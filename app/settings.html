@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="csrf-token" content="__TOKEN__">
+  <title>Teknik ayarlar · cPanel Aktarım</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/settings.js" defer></script>
+</head>
+<body>
+<main>
+  <header><span class="tag">TEKNİK YÖNETİM</span><h1>Teknik ayarlar</h1><a href="/">← Aktarım paneline dön</a><p>Sunucu → şifreli Google Drive arşivi → sunucu · Şifreler kalıcı olarak saklanmaz. Kullanıcı ve sunucu bilgileri aktarım geçmişinde tutulur.</p></header>
+  <form id="connections" autocomplete="off">
+    <div class="servers">
+      <fieldset><legend>01 · Kaynak sunucu</legend>
+        <label>Sunucu adresi<input name="source.host" placeholder="kaynak.example.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label>
+        <label>cPanel kullanıcı adı<input name="source.username" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>cPanel şifresi<input name="source.password" type="password" required maxlength="4096" autocomplete="off"></label>
+        <details><summary>SSH bağlantı noktası</summary><label>SSH portu<input name="source.port" type="number" min="1" max="65535" value="22" required></label></details>
+      </fieldset>
+      <fieldset><legend>02 · Hedef sunucu</legend>
+        <label>Sunucu adresi<input name="target.host" placeholder="hedef.example.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label>
+        <label>cPanel kullanıcı adı<input name="target.username" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>cPanel şifresi<input name="target.password" type="password" required maxlength="4096" autocomplete="off"></label>
+        <details><summary>SSH bağlantı noktası</summary><label>SSH portu<input name="target.port" type="number" min="1" max="65535" value="22" required></label></details>
+      </fieldset>
+    </div>
+    <div class="address-actions"><button id="save" type="button" class="secondary">Adresleri kaydet</button><button id="clear" type="button" class="secondary">Kayıtlı adresleri temizle</button><span id="saved" role="status"></span></div>
+    <section><h2>Aktarım kapsamı</h2><div class="folders"><label><input type="checkbox" name="folder" value="public_html" checked> public_html</label><label><input type="checkbox" name="folder" value="etc" checked> etc</label><label><input type="checkbox" name="folder" value="mail" checked> mail</label></div><p class="muted">Hedefteki mevcut veriler korunacak. MySQL, WHM, root ve DNS işlemleri kapsam dışıdır.</p></section>
+    <div class="actions"><button id="test" type="submit">Bağlantıları test et</button></div>
+  </form>
+  <section class="notice"><strong>Güvenli aktarım</strong><p>Dosya içerikleri bu cihazdan geçmez. Arşiv kaynakta şifrelenir, Drive üzerinden hedefte ayrı bir alana alınır ve dosya özetleri doğrulanır. Sunucudaki işler panel bağlantısından bağımsız çalışır. Mevcut hedef klasörlere yayınlama ve posta hesabı doğrulaması ayrı bir adımdır; arşivin gelmesi aktarımın tamamlandığı anlamına gelmez.</p><p>SSH sunucu kimliği mevcut güvenilmiş anahtar kayıtlarıyla doğrulanır. Bilinmeyen veya değişmiş anahtar otomatik kabul edilmez.</p></section>
+  <section><h2>Google Drive bağlantısı</h2><p>Yalnızca uygulamanın oluşturduğu dosyalara erişilir. Google erişim bilgileri bu panelde kalıcı saklanmaz.</p>
+    <details><summary>Google bağlantısını kur</summary><form id="drive-client" autocomplete="off"><label>OAuth istemci kimliği<input name="client_id" required autocomplete="off" spellcheck="false"></label><label>OAuth istemci sırrı<input name="client_secret" type="password" required autocomplete="off"></label><button type="submit">Google bağlantısını hazırla</button></form></details>
+    <p id="drive-status" role="status">Google bağlantısı kontrol ediliyor.</p><a id="drive-auth" hidden>Google ile bağlan</a><button id="drive-folder" type="button" hidden>Aktarım alt klasörünü oluştur</button><button id="restore-drive" type="button">Kayıtlı aktarımın yedek bağlantısını geri al</button>
+  </section>
+  <section><h2>Pilot aktarım</h2><p>Yukarıdaki iki hesabın giriş bilgileri yalnızca işlem sırasında kullanılır. Aktarım hedefte doğrulanır ve çakışma yoksa üç klasöre yayınlanır.</p><button id="prepare-job" type="button">Yalnızca ön kontrol yap</button><label>Aktarım kimliği<input id="job-id" autocomplete="off" spellcheck="false" maxlength="24"></label><button id="start-job" type="button">Aktarımı başlat</button><button id="job-status-button" type="button">Durumu tekrar al</button><button id="stop-job" type="button">Durdur</button><p id="job-status" role="status">Henüz aktarım hazırlanmadı.</p><pre id="job-progress"></pre></section>
+  <section><h2>Hedefe yayınlama</h2><p>Önce çakışmalar kontrol edilir. Farklı bir mevcut dosyanın üzerine yazılmaz. Posta hesapları hedef cPanel’in kendi kullanıcı kimliğiyle oluşturulur; kaynak şifre özeti korunur.</p><button id="publication-plan" type="button">Çakışmaları ve posta hesaplarını kontrol et</button><button id="publish-job" type="button">Doğrulanan dosyaları hedefe yayınla</button><button id="verify-mail" type="button">Posta klasörlerini ve mesaj sayılarını doğrula</button></section>
+  <section aria-live="polite" aria-atomic="false"><h2>Bağlantı sonuçları</h2><p id="status" role="status">Henüz test yapılmadı.</p><div id="results"></div></section>
+</main>
+</body>
+</html>
