@@ -1,16 +1,9 @@
 const form = document.querySelector('#transfer-form');
-const token = document.querySelector('meta[name=csrf-token]').content;
+const api = panelApi;
 const message = document.querySelector('#form-status');
 const start = document.querySelector('#start');
 const history = document.querySelector('#history');
-let records = [], selected = null, fileOffset = 0, fileCredentials = null, busy = false, fileGeneration = 0, historyVersion = '';
-
-async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token}, body: body === undefined ? undefined : JSON.stringify(body)});
-  const result = await response.json();
-  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'İşlem tamamlanamadı.');
-  return result;
-}
+let records = [], selected = null, fileOffset = 0, fileCredentials = null, busy = false, fileGeneration = 0, historyVersion = '', refreshing = false;
 function credentials() {
   return Object.fromEntries(['source', 'target'].map(side => [side, Object.fromEntries(['host', 'username', 'password', 'port'].map(key => {
     const value = form.elements[side + '.' + key].value;
@@ -22,6 +15,14 @@ function element(tag, text, className) {
   const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node;
 }
 const numberFormat = new Intl.NumberFormat('tr-TR', {maximumFractionDigits: 1});
+function errorText(value) {
+  const messages = {
+    INSUFFICIENT_ACCOUNT_CAPACITY: 'Kaynak veya hedef hesabın boş disk veya inode kotası yetersiz. Hesap kotalarını kontrol edin.',
+    INSUFFICIENT_FILESYSTEM_CAPACITY: 'Hosting sunucusunda yeterli boş disk alanı veya inode yok.',
+    ACCOUNT_CAPACITY_NOT_VERIFIED: 'Hesap kapasitesi doğrulanamadı; güvenli aktarım başlatılamadı.'
+  };
+  return String(value).replace(/INSUFFICIENT_ACCOUNT_CAPACITY|INSUFFICIENT_FILESYSTEM_CAPACITY|ACCOUNT_CAPACITY_NOT_VERIFIED/g, code => messages[code]);
+}
 function size(bytes) {
   if (bytes === undefined) return '';
   const unit = bytes < 1024 ? 0 : bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
@@ -60,7 +61,7 @@ function renderHistory() {
     }
     if (record.mail_verification?.matching) state.append(element('small', record.mail_verification.target.messages + ' posta mesajı doğrulandı'));
     if (record.mail_verification?.quota_exceeded) state.append(element('small', 'Posta kotası aşılmış', 'error'));
-    if (record.last_error || record.connection_error) state.append(element('small', record.last_error || record.connection_error, 'error'));
+    if (record.last_error || record.connection_error) state.append(element('small', errorText(record.last_error || record.connection_error), 'error'));
     if (!record.monitoring && ['running', 'starting', 'start_interrupted', 'files_complete'].includes(record.stage)) state.append(element('small', 'Güncel durum için tekrar bağlanın.'));
     row.append(state);
     const backup = element('td');
@@ -81,14 +82,20 @@ function renderHistory() {
     }
     row.append(actions); history.append(row);
   }
-  document.querySelector('#history-status').textContent = records.length ? records.length + ' aktarım kayıtlı.' : 'Henüz aktarım yok. İlk hesabınızı yukarıdan taşıyabilirsiniz.';
 }
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  const refreshButton = document.querySelector('#refresh-history');
+  refreshButton.disabled = true; refreshButton.textContent = 'Güncelleniyor…';
   try {
     records = await api('/api/jobs');
     const version = JSON.stringify(records);
     if (version !== historyVersion) { historyVersion = version; renderHistory(); }
-  } catch (error) { document.querySelector('#history-status').textContent = error.message; }
+    const count = records.length ? records.length + ' aktarım kayıtlı.' : 'Henüz aktarım yok.';
+    document.querySelector('#history-status').textContent = count + ' Otomatik güncelleniyor · Son güncelleme: ' + new Date().toLocaleTimeString('tr-TR');
+  } catch (error) { document.querySelector('#history-status').textContent = 'Canlı bağlantı kesildi; tekrar deneniyor. Son görülen kayıtlar gösteriliyor. ' + error.message; }
+  finally { refreshing = false; refreshButton.disabled = false; refreshButton.textContent = 'Şimdi güncelle'; }
 }
 async function showFiles() {
   if (!fileCredentials || !selected) throw new Error('Dosya listesi için hesap bilgilerini yeniden girin.');
@@ -108,20 +115,28 @@ async function showFiles() {
 form.addEventListener('submit', async event => {
   event.preventDefault(); if (busy) return; busy = true;
   const body = credentials(); start.disabled = true; form.querySelectorAll('fieldset').forEach(node => node.disabled = true);
+  const buttonLabel = start.textContent;
+  start.textContent = selected ? 'Bağlanılıyor…' : 'Başlatılıyor…';
+  form.setAttribute('aria-busy', 'true');
+  let requestSent = false;
   try {
     if (selected?.action === 'files') {
       fileCredentials = body; fileOffset = 0; await showFiles(); message.textContent = 'Dosya listesi açıldı.';
     } else if (selected) {
       await api(`/api/jobs/${selected.record.id}/reconnect`, 'POST', body); message.textContent = 'Sunucudaki durum alındı.';
     } else {
-      message.textContent = 'Bağlantılar ve boş alan kontrol ediliyor. Aktarım listenize ekleniyor…';
+      message.textContent = 'Başlatma isteği gönderiliyor. Kontroller bitmeden aktarım başlamış sayılmaz; durum listede otomatik güncellenecek.';
       await api('/api/hosts', 'PUT', {source: body.source.host, target: body.target.host});
-      await api('/api/transfers', 'POST', body);
-      message.textContent = 'Aktarım başladı. Listeden takip edebilir, sıradaki hesabı girebilirsiniz.';
+      requestSent = true;
+      const job = await api('/api/transfers', 'POST', body);
+      message.textContent = 'Aktarım başladı · ' + job.id + '. Listeden canlı takip edebilir, sıradaki hesabı girebilirsiniz.';
     }
     await refresh();
-  } catch (error) { message.textContent = error.message; await refresh(); }
-  finally { clearPasswords(); start.disabled = false; form.querySelectorAll('fieldset').forEach(node => node.disabled = false); busy = false; }
+  } catch (error) {
+    message.textContent = selected ? errorText(error.message) : (requestSent ? 'Başlatma sonucu: ' : 'Aktarım başlamadı: ') + errorText(error.message) + (requestSent ? ' Yeniden başlatmadan önce listedeki durumu kontrol edin.' : '');
+    await refresh();
+  }
+  finally { clearPasswords(); start.disabled = false; start.textContent = buttonLabel; form.setAttribute('aria-busy', 'false'); form.querySelectorAll('fieldset').forEach(node => node.disabled = false); busy = false; }
 });
 document.querySelector('#new-transfer').addEventListener('click', () => { if (busy) return; fileGeneration++; selected = null; fileCredentials = null; clearPasswords(); start.textContent = 'Aktarımı başlat →'; document.querySelector('#new-transfer').hidden = true; message.textContent = ''; document.querySelector('#file-section').hidden = true; });
 document.querySelector('#close-files').addEventListener('click', () => { fileGeneration++; fileCredentials = null; document.querySelector('#file-section').hidden = true; });

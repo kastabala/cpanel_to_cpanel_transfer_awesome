@@ -117,6 +117,30 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertIn('id="drive-client"', settings)
         self.assertIn('id="publish-job"', settings)
 
+    def test_old_page_can_refresh_its_token_without_executing_rejected_start(self):
+        stale = self.headers.copy()
+        with patch.object(main, 'TOKEN', 'replacement-server-token'), patch.object(main.jobs, 'prepare') as prepare:
+            rejected = self.client.post('/api/transfers', json=self.body(), headers=stale)
+            self.assertEqual(rejected.status_code, 403)
+            self.assertEqual(rejected.json().get('code'), 'csrf_expired')
+            self.assertEqual(list(main.DATA.glob('job-*.json')), [])
+            prepare.assert_not_called()
+            refreshed = self.client.get('/api/jobs')
+            self.assertEqual(refreshed.headers.get('x-csrf-token'), main.TOKEN)
+            self.assertEqual(refreshed.headers.get('cache-control'), 'no-store')
+            saved = self.client.put('/api/hosts', json={'source': 'source.example.com', 'target': 'target.example.com'},
+                                    headers={'x-csrf-token': refreshed.headers['x-csrf-token']})
+            self.assertEqual(saved.status_code, 200)
+
+    def test_cross_origin_cannot_use_refresh_header_to_write(self):
+        response = self.client.get('/health', headers={'origin': 'https://other.example'})
+        self.assertNotIn('access-control-allow-origin', response.headers)
+        blocked = self.client.post('/api/transfers', json=self.body(),
+            headers={'origin': 'https://other.example', 'x-csrf-token': main.TOKEN})
+        self.assertEqual(blocked.status_code, 403)
+        self.assertNotEqual(blocked.json().get('code'), 'csrf_expired')
+        self.assertEqual(list(main.DATA.glob('job-*.json')), [])
+
     def test_background_monitor_finishes_and_releases_credentials(self):
         identifier = "e" * 24
         main.persist_job({"id": identifier, "stage": "running", "source_host": "source.example.com", "target_host": "target.example.com",
@@ -408,6 +432,30 @@ class TransferHistoryTests(unittest.TestCase):
             with self.assertRaises(main.HTTPException):
                 asyncio.run(main.ensure_drive(body))
             self.assertEqual(main.google_connection, {})
+
+    def test_drive_can_recover_from_matching_target_when_source_is_unavailable(self):
+        identifier, body = self.record('complete')
+        restored = {'token': {'refresh_token': 'valid'}, 'folder': {'id': 'good'}}
+        def restore(endpoint, key):
+            if endpoint == body.source:
+                raise ConnectionError('source offline')
+            self.assertEqual(endpoint, body.target)
+            self.assertEqual(key, identifier)
+            return restored
+        with patch.dict(main.google_connection, {}, clear=True), \
+             patch.object(main.jobs, 'restore_drive', side_effect=restore), \
+             patch.object(main, 'validate_drive', new=AsyncMock(return_value=restored)):
+            self.assertEqual(asyncio.run(main.ensure_drive(body)), restored)
+
+    def test_drive_restore_does_not_try_other_target_account(self):
+        identifier, body = self.record('complete')
+        wrong = body.model_copy(update={'target': body.target.model_copy(update={'username': 'other'})})
+        with patch.dict(main.google_connection, {}, clear=True), \
+             patch.object(main.jobs, 'restore_drive', side_effect=ConnectionError('source offline')) as restore:
+            with self.assertRaises(main.HTTPException):
+                asyncio.run(main.ensure_drive(wrong))
+        self.assertTrue(restore.call_args_list)
+        self.assertTrue(all(call.args[0] == body.source for call in restore.call_args_list))
 
     def test_rejected_restored_drive_candidate_is_not_installed(self):
         self.record("complete", "5" * 24)

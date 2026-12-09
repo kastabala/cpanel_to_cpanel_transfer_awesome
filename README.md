@@ -49,11 +49,11 @@ SSH anahtarı veya Drive hazırlığı tamamlanmazsa aktarım yazma aşamasına 
 
 1. Kaynak ve hedef sunucu adreslerini, cPanel kullanıcı adlarını ve şifrelerini girin.
 2. **Aktarımı başlat** seçeneğine basın. Uygulama erişimi ve kapasiteyi kontrol eder, yedeği gönderir, hedefte ayrı alana alır ve doğrular. Çakışma yoksa dosyaları hedefe yerleştirir ve postaları karşılaştırır.
-3. Geçmişteki satırdan ilerlemeyi ve sonucu izleyin. Sonraki hesap için bilgileri değiştirip yeni bir aktarım başlatın.
+3. Geçmişteki satırdan ilerlemeyi ve sonucu izleyin. Liste beş saniyede bir güncellenir; son güncelleme saati gösterilir. Bağlantı kesilirse eski kayıtların gösterildiği belirtilir. Sonraki hesap için bilgileri değiştirip yeni bir aktarım başlatın.
 4. **Dosyalar** ile kaynağın kayıtlı dosya listesini sayfa sayfa açın. Hedefte yerleştirme tamamlandığında liste doğrulanan dosyalar olarak etiketlenir. Listeyi yeniden açmak veya bağlantıyı geri almak için şifreler tekrar istenir.
 5. **Drive'da aç** bağlantısı ilgili yedek klasörüne gider. Yedek adı tarih, kaynak/hedef kullanıcıları, sunucular ve benzersiz aktarım kimliğini içerir; `backup.json` aynı eşlemeyi yedekte tutar.
 
-Sunucu adresleri hatırlanır. Kullanıcı adları ve sunucular aktarım geçmişinde tutulur; cPanel şifreleri kalıcı saklanmaz. Google bağlantısı uygulama yeniden başlatılınca tekrar kurulabilir veya teknik sayfada kayıtlı aktarımın kaynak hesap bilgileriyle geri alınabilir.
+Sunucu adresleri hatırlanır. Kullanıcı adları ve sunucular aktarım geçmişinde tutulur; cPanel şifreleri kalıcı saklanmaz. Google bağlantısı uygulama yeniden başlatılınca tekrar kurulabilir veya teknik sayfada kayıtlı aktarımın hesap bilgileriyle geri alınabilir. Kaynak erişilemiyorsa aynı aktarımın eşleşen hedef hesabındaki bağlantı kaydı denenir.
 
 ## Veri koruması ve sonuçlar
 
@@ -90,7 +90,13 @@ docker run --rm --network none -e DATA_DIR=/tmp/transfer-tests \
   cpanel-migration-mvp-app:latest python -m unittest discover -s /tests
 ```
 
-32 test; geçmiş, hesap eşleşmesi, eşzamanlı durum güncellemeleri, kesinti sonrası toparlanma, hedef çakışması ve posta korumalarını sınar. Uzak bağlantılar testlerde taklit edilir; bunlar gerçek sunucu aktarımının yerine geçmez.
+36 Python testi; geçmiş, hesap eşleşmesi, eşzamanlı durum güncellemeleri, kesinti sonrası toparlanma, hedef çakışması, posta korumaları ve eski sayfanın güvenlik anahtarını yenilemesini sınar. Uzak bağlantılar testlerde taklit edilir; bunlar gerçek sunucu aktarımının yerine geçmez.
+
+İstemcideki otomatik güncelleme, başlatma göstergesi, kapasite hatası ve güvenli tekrar denemeyi sınayan yedi test Node.js'in yerleşik test çalıştırıcısıyla çalışır (geliştirme için Node.js 18 veya üzeri; ek paket gerekmez):
+
+```sh
+node --test tests/frontend.test.cjs
+```
 
 Bir gerçek hesap pilotunda dosya doğrulaması, 572 mesajın kaynak/hedef eşleşmesi ve cPanel SSO üzerinden webmail erişimi doğrulandı. Yeni kurulumlarda aynı sonuç garanti edilmez. Posta kutusunun kendi şifresiyle giriş ve yeni mesaj teslimi pilotta doğrulanmış sayılmaz.
 

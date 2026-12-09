@@ -209,9 +209,13 @@ async def ensure_drive(body):
             google_connection.update(validated)
             return validated
     for previous in saved_jobs():
-        if previous["source_host"] == body.source.host and previous.get("source_username") == body.source.username:
+        for side in ("source", "target"):
+            endpoint = getattr(body, side)
+            if (previous[side + "_host"] != endpoint.host or previous.get(side + "_username") != endpoint.username
+                    or previous.get(side + "_port", 22) != endpoint.port):
+                continue
             try:
-                restored = await asyncio.to_thread(jobs.restore_drive, body.source, previous["id"])
+                restored = await asyncio.to_thread(jobs.restore_drive, endpoint, previous["id"])
                 validated = await validate_drive(restored)
             except Exception:
                 continue
@@ -531,9 +535,9 @@ async def local_only(request: Request, call_next):
         if origin and origin not in {"http://localhost:8090", "http://127.0.0.1:8090"}:
             return JSONResponse({"detail": "Geçersiz kaynak."}, status_code=403)
         if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), TOKEN):
-            return JSONResponse({"detail": "Paneli yenileyin."}, status_code=403)
+            return JSONResponse({"detail": "Paneli yenileyin.", "code": "csrf_expired"}, status_code=403)
     response = await call_next(request)
-    response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+    response.headers.update({"Cache-Control": "no-store", "X-CSRF-Token": TOKEN, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
     return response
 
 
