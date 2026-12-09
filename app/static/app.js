@@ -1,185 +1,132 @@
-const form = document.querySelector('#connections');
+const form = document.querySelector('#transfer-form');
 const token = document.querySelector('meta[name=csrf-token]').content;
-const saved = document.querySelector('#saved');
-const status = document.querySelector('#status');
-const results = document.querySelector('#results');
-let saving = false;
-
-const driveStatus = document.querySelector('#drive-status');
-const driveFolder = document.querySelector('#drive-folder');
-async function refreshDrive() {
-  try {
-    const value = await api('/api/drive/status');
-    driveStatus.textContent = value.connected ? 'Google Drive bağlı · Yalnızca uygulamanın dosyaları' + (value.folder ? ' · ' + value.folder.name : '') : 'Google Drive henüz bağlı değil.';
-    driveFolder.hidden = !value.connected || Boolean(value.folder);
-  } catch (error) { driveStatus.textContent = error.message; }
-}
-document.querySelector('#drive-client').addEventListener('submit', async event => {
-  event.preventDefault();
-  const fields = event.target.elements;
-  try {
-    const value = await api('/api/drive/client', 'POST', {client_id: fields.client_id.value, client_secret: fields.client_secret.value});
-    const link = document.querySelector('#drive-auth');
-    link.href = value.url; link.hidden = false;
-    driveStatus.textContent = 'Google ile bağlan bağlantısından sınırlı erişimi tamamlayın.';
-  } catch (error) { driveStatus.textContent = error.message; }
-  finally { fields.client_secret.value = ''; }
-});
-driveFolder.addEventListener('click', async () => {
-  driveFolder.disabled = true;
-  try { await api('/api/drive/folder', 'POST', {}); await refreshDrive(); }
-  catch (error) { driveStatus.textContent = error.message; }
-  finally { driveFolder.disabled = false; }
-});
-refreshDrive();
-
-function endpoints() {
-  return Object.fromEntries(['source', 'target'].map(side => [side,
-    Object.fromEntries(['host', 'username', 'password', 'port'].map(key => {
-      const value = form.elements[`${side}.${key}`].value;
-      return [key, key === 'port' ? Number(value) : value];
-    }))]));
-}
-const jobStatus = document.querySelector('#job-status');
-const jobId = document.querySelector('#job-id');
-const jobProgress = document.querySelector('#job-progress');
-let polling;
-api('/api/jobs').then(jobs => {
-  if (!jobId.value && jobs.length) {
-    jobId.value = jobs[0].id;
-    if (jobs[0].mail_verification?.matching) {
-      jobProgress.textContent = JSON.stringify(jobs[0].mail_verification, null, 2);
-      jobStatus.textContent = `Aktarım doğrulandı · ${jobs[0].mail_verification.target.messages} posta mesajı eşleşiyor. Güncel durumu hesap bilgileriyle tekrar sorgulayabilirsiniz.`;
-      if (jobs[0].mail_verification.quota_exceeded) jobStatus.textContent += ' Posta kotası aşılmış; yeni mesaj alımı için kota düzeltilmeli.';
-    } else jobStatus.textContent = 'Kayıtlı aktarım bulundu. Hesap bilgilerini girerek sunucudaki durumunu tekrar alabilirsiniz.';
-  }
-}).catch(() => {});
-async function getJobStatus() {
-  try {
-    const value = await api(`/api/jobs/${jobId.value}/status`, 'POST', endpoints());
-    jobProgress.textContent = JSON.stringify(value, null, 2);
-    jobStatus.textContent = value.target.stage === 'complete' ? 'Dosya özetleri ve cPanel posta hesapları doğrulandı. Posta kutusuna giriş ve yeni mesaj teslimi ayrıca doğrulanmalı.' : value.target.stage === 'staged_verified' ? 'Arşiv hedefte doğrulandı; güvenli yayınlama hazırlanıyor.' : 'Sunucudaki güncel durum alındı.';
-    if (['complete', 'publication_blocked', 'blocked'].includes(value.target.stage) || value.source.stage === 'blocked') clearInterval(polling);
-  } catch (error) { jobStatus.textContent = error.message; clearInterval(polling); }
-}
-document.querySelector('#prepare-job').addEventListener('click', async event => {
-  event.target.disabled = true;
-  jobStatus.textContent = 'İki hesapta kota ve erişim doğrulanıyor; ayrı aktarım alanı hazırlanıyor…';
-  try {
-    const body = endpoints(); body.folders = [...form.querySelectorAll('[name=folder]:checked')].map(item => item.value);
-    const value = await api('/api/jobs/prepare', 'POST', body);
-    jobId.value = value.id; jobProgress.textContent = JSON.stringify(value, null, 2);
-    jobStatus.textContent = 'Hazır. Şifreli arşivi göndermek için aktarımı başlatın.';
-  } catch (error) { jobStatus.textContent = error.message; }
-  finally { event.target.disabled = false; }
-});
-document.querySelector('#start-job').addEventListener('click', async event => {
-  event.target.disabled = true;
-  try {
-    if (!jobId.value) {
-      const body = endpoints(); body.folders = [...form.querySelectorAll('[name=folder]:checked')].map(item => item.value);
-      jobStatus.textContent = 'Kapasite ve erişim doğrulanıyor; aktarım hazırlanıyor…';
-      const prepared = await api('/api/jobs/prepare', 'POST', body);
-      jobId.value = prepared.id;
-    }
-    await api(`/api/jobs/${jobId.value}/start`, 'POST', endpoints());
-    jobStatus.textContent = 'Sunucudaki bağımsız aktarım başladı. Bu panel kapanırsa aktarım devam eder; kimlik ve hesap bilgileriyle durumu tekrar alabilirsiniz.';
-    clearInterval(polling); polling = setInterval(getJobStatus, 5000);
-    await getJobStatus();
-  } catch (error) { jobStatus.textContent = error.message; }
-  finally { event.target.disabled = false; }
-});
-document.querySelector('#job-status-button').addEventListener('click', getJobStatus);
-document.querySelector('#stop-job').addEventListener('click', async () => {
-  try { await api(`/api/jobs/${jobId.value}/stop`, 'POST', endpoints()); clearInterval(polling); jobStatus.textContent = 'Durdurma isteği iki sunucuya iletildi. Durumu tekrar alarak doğrulayın.'; }
-  catch (error) { jobStatus.textContent = error.message; }
-});
-document.querySelector('#publication-plan').addEventListener('click', async () => {
-  try { const value = await api(`/api/jobs/${jobId.value}/publication-plan`, 'POST', endpoints()); jobProgress.textContent = JSON.stringify(value, null, 2); jobStatus.textContent = value.conflict_count ? 'Çakışmalar var; mevcut dosyalara yazılmadı.' : 'Mevcut dosyalarla çakışma yok.'; }
-  catch (error) { jobStatus.textContent = error.message; }
-});
-document.querySelector('#publish-job').addEventListener('click', async event => {
-  event.target.disabled = true;
-  try { await api(`/api/jobs/${jobId.value}/publish`, 'POST', endpoints()); jobStatus.textContent = 'Hedefte yayınlama ve doğrulama başladı.'; clearInterval(polling); polling = setInterval(getJobStatus, 5000); }
-  catch (error) { jobStatus.textContent = error.message; }
-  finally { event.target.disabled = false; }
-});
-document.querySelector('#verify-mail').addEventListener('click', async () => {
-  try { const value = await api(`/api/jobs/${jobId.value}/verify-mail`, 'POST', endpoints()); jobProgress.textContent = JSON.stringify(value, null, 2); jobStatus.textContent = value.matching ? 'Kaynak ve hedef posta klasörleri, mesaj sayıları ve mesaj boyutları eşleşiyor. Şifreyle giriş ve yeni mesaj teslimi ayrıca sınanmalı.' : 'Posta sayıları farklı; ayrıntıları kontrol edin.'; }
-  catch (error) { jobStatus.textContent = error.message; }
-});
+const message = document.querySelector('#form-status');
+const start = document.querySelector('#start');
+const history = document.querySelector('#history');
+let records = [], selected = null, fileOffset = 0, fileCredentials = null, busy = false, fileGeneration = 0, historyVersion = '';
 
 async function api(path, method = 'GET', body) {
   const response = await fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token}, body: body === undefined ? undefined : JSON.stringify(body)});
-  const data = await response.json();
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'İşlem başarısız.');
-  return data;
+  const result = await response.json();
+  if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'İşlem tamamlanamadı.');
+  return result;
 }
-async function save(clear = false) {
-  if (saving) return;
-  saving = true;
-  const buttons = [document.querySelector('#save'), document.querySelector('#clear')];
-  buttons.forEach(b => b.disabled = true);
-  try {
-    const hosts = Object.fromEntries(['source', 'target'].map(side => [side, clear ? '' : form.elements[side + '.host'].value.trim()]));
-    await api('/api/hosts', 'PUT', hosts);
-    if (clear) ['source', 'target'].forEach(side => form.elements[side + '.host'].value = '');
-    saved.textContent = clear ? 'Kayıtlı adresler temizlendi.' : 'Yalnızca sunucu adresleri kaydedildi.';
-  } catch (error) { saved.textContent = error.message; }
-  finally { saving = false; buttons.forEach(b => b.disabled = false); }
+function credentials() {
+  return Object.fromEntries(['source', 'target'].map(side => [side, Object.fromEntries(['host', 'username', 'password', 'port'].map(key => {
+    const value = form.elements[side + '.' + key].value;
+    return [key, key === 'port' ? Number(value) : key === 'password' ? value : value.trim()];
+  }))]));
 }
-document.querySelector('#save').addEventListener('click', () => save());
-document.querySelector('#clear').addEventListener('click', () => save(true));
-api('/api/hosts').then(hosts => ['source', 'target'].forEach(side => {
-  const field = form.elements[side + '.host'];
-  if (!field.value) field.value = hosts[side];
-})).catch(() => { saved.textContent = 'Kayıtlı adresler okunamadı.'; });
-
-function paragraph(parent, text, className = '') {
-  const node = document.createElement('p');
-  node.textContent = text;
-  node.className = className;
-  parent.append(node);
+function clearPasswords() { for (const side of ['source', 'target']) form.elements[side + '.password'].value = ''; }
+function element(tag, text, className) {
+  const node = document.createElement(tag); if (text !== undefined) node.textContent = text; if (className) node.className = className; return node;
 }
-function render(data) {
-  results.replaceChildren();
-  for (const [side, label] of [['source', 'Kaynak'], ['target', 'Hedef']]) {
-    const result = data[side];
-    const box = document.createElement('div'); box.className = 'result';
-    const title = document.createElement('h3'); title.textContent = `${label} · SSH · ${result.status}`; title.className = result.status;
-    box.append(title); paragraph(box, result.message);
-    if (result.home) paragraph(box, 'Hesap home: ' + result.home);
-    if (result.rsync_version) paragraph(box, result.rsync_version);
-    for (const [name, available] of Object.entries(result.tools || {})) paragraph(box, `${name}: ${available ? 'PASS' : 'BLOCKED'}`);
-    for (const [folder, state] of Object.entries(result.folders || {})) paragraph(box, `${folder}: ${state.directory && state.readable ? 'okunabilir dizin' : 'BLOCKED'} · Yazma yetkisi: ${state.writable ? 'var' : 'yok'}`);
-    const quota = result.capacity?.quota;
-    if (result.capacity) paragraph(box, 'Fiziksel boş disk: ' + (result.capacity.physical_free_bytes / 1024 ** 3).toFixed(2) + ' GiB');
-    if (quota?.byte_limit > 0) paragraph(box, 'Hesapta kalan kota: ' + ((Number(quota.byte_limit) - Number(quota.bytes_used)) / 1024 ** 3).toFixed(2) + ' GiB');
-    else if (result.capacity) paragraph(box, 'Hesap kota sınırı: NOT VERIFIED; aktarım bütçesi henüz hesaplanmadı.');
-    if (result.email) paragraph(box, 'cPanel posta hesapları: ' + result.email.status + (result.email.mailbox_count === null ? '' : ' · ' + result.email.mailbox_count + ' hesap') + ' · Mesajlar ve giriş: NOT VERIFIED');
-    for (const address of result.outbound || []) paragraph(box, 'Diğer sunucuya SSH: ' + (address.connected ? 'PASS' : 'BLOCKED') + (address.address ? ' · ' + address.address : ''));
-    results.append(box);
+const numberFormat = new Intl.NumberFormat('tr-TR', {maximumFractionDigits: 1});
+function size(bytes) {
+  if (bytes === undefined) return '';
+  const unit = bytes < 1024 ? 0 : bytes < 1024 ** 2 ? 1 : bytes < 1024 ** 3 ? 2 : 3;
+  return numberFormat.format(bytes / 1024 ** unit) + ' ' + ['B', 'KB', 'MB', 'GB'][unit];
+}
+const labels = {preparing: 'Hazırlanıyor', prepared: 'Hazır', starting: 'Başlıyor', running: 'Aktarılıyor', files_complete: 'Postalar doğrulanıyor', complete: 'Tamamlandı', failed: 'Başlatılamadı', blocked: 'İnceleme gerekli', stopped: 'Durduruldu', start_interrupted: 'Durum kontrolü gerekli', verification_required: 'Doğrulama gerekli'};
+const phases = {hashing: 'Dosyalar kontrol ediliyor', archiving: 'Yedek hazırlanıyor', indexing_backup: 'Yedek kaydediliyor', uploading: 'Yedek gönderiliyor', uploaded: 'Yedek hazır', waiting_for_source: 'Kaynak bekleniyor', downloading: 'Hedefe aktarılıyor', staging: 'Dosyalar doğrulanıyor', staged_verified: 'Son kontroller yapılıyor', publishing: 'Dosyalar yerleştiriliyor', publishing_archive: 'Yedek tamamlanıyor', complete: 'Dosyalar doğrulandı', publication_blocked: 'Dosya çakışması var', blocked: 'İnceleme gerekli'};
+function choose(record, action) {
+  if (busy) return;
+  fileGeneration++; selected = {record, action}; fileCredentials = null; clearPasswords();
+  document.querySelector('#file-section').hidden = true;
+  for (const side of ['source', 'target']) for (const key of ['host', 'username', 'port']) form.elements[side + '.' + key].value = record[side + '_' + key] || (key === 'port' ? 22 : '');
+  start.textContent = action === 'files' ? 'Dosyaları göster' : 'Durumu tekrar al';
+  document.querySelector('#new-transfer').hidden = false;
+  message.textContent = 'Bu aktarımın şifrelerini yeniden girin. Yeni bir aktarım başlatılmayacak.';
+  form.scrollIntoView({behavior: 'smooth', block: 'start'});
+}
+function renderHistory() {
+  history.replaceChildren();
+  for (const record of records) {
+    const row = element('tr');
+    for (const side of ['source', 'target']) {
+      const cell = element('td'); cell.append(element('strong', record[side + '_username'] || 'Önceki hesap'), element('small', record[side + '_host']));
+      if (side === 'source') cell.append(element('small', record.created_at ? new Date(record.created_at * 1000).toLocaleString('tr-TR') : 'Önceki aktarım'));
+      row.append(cell);
+    }
+    const state = element('td'); state.append(element('span', labels[record.stage] || record.stage, 'badge ' + record.stage));
+    const last = record.last_status;
+    if (last && !['complete', 'failed', 'blocked', 'stopped', 'verification_required'].includes(record.stage)) {
+      const remote = ['waiting_for_source', 'prepared', 'drive_connection'].includes(last.target?.stage) ? last.source : last.target;
+      state.append(element('small', phases[remote?.stage] || 'İşlem sürüyor'));
+      const done = remote?.bytes_done ?? remote?.progress?.bytes, total = remote?.total_bytes ?? remote?.progress?.totalBytes;
+      if (Number(total) > 0 && done !== undefined) {
+        const progress = element('progress'); progress.max = total; progress.value = Math.min(done, total); progress.setAttribute('aria-label', 'Aktarılan veri'); state.append(progress, element('small', `${size(done)} / ${size(total)}`));
+      }
+    }
+    if (record.mail_verification?.matching) state.append(element('small', record.mail_verification.target.messages + ' posta mesajı doğrulandı'));
+    if (record.mail_verification?.quota_exceeded) state.append(element('small', 'Posta kotası aşılmış', 'error'));
+    if (record.last_error || record.connection_error) state.append(element('small', record.last_error || record.connection_error, 'error'));
+    if (!record.monitoring && ['running', 'starting', 'start_interrupted', 'files_complete'].includes(record.stage)) state.append(element('small', 'Güncel durum için tekrar bağlanın.'));
+    row.append(state);
+    const backup = element('td');
+    if (record.drive_folder_id && record.backup_name) {
+      const link = element('a', 'Drive’da aç'); link.href = 'https://drive.google.com/drive/folders/' + encodeURIComponent(record.drive_backup_id || record.drive_folder_id); link.target = '_blank'; link.rel = 'noopener noreferrer'; backup.append(link, element('small', record.backup_name, 'backup-name'));
+    } else backup.append(element('small', 'Henüz hazırlanmadı'));
+    if (record.files !== undefined) backup.append(element('small', record.files.toLocaleString('tr-TR') + ' dosya · ' + size(record.bytes)));
+    row.append(backup);
+    const actions = element('td');
+    const files = element('button', 'Dosyalar', 'secondary'); files.type = 'button'; files.addEventListener('click', () => choose(record, 'files')); actions.append(files);
+    if (record.stage !== 'complete') {
+      const reconnect = element('button', 'Durumu al', 'secondary'); reconnect.type = 'button'; reconnect.addEventListener('click', () => choose(record, 'reconnect')); actions.append(reconnect);
+    }
+    if (record.monitoring) {
+      const stop = element('button', 'Durdur', 'secondary'); stop.type = 'button'; stop.addEventListener('click', async () => {
+        try { await api(`/api/jobs/${record.id}/stop-active`, 'POST', {}); await refresh(); } catch (error) { message.textContent = error.message; }
+      }); actions.append(stop);
+    }
+    row.append(actions); history.append(row);
   }
-  paragraph(results, 'Doğrudan bağlantı: ' + data.direct_connection + (data.direction ? ' · ' + (data.direction === 'source_push' ? 'Kaynak hedefe gönderir' : 'Hedef kaynaktan çeker') : ''));
-  paragraph(results, data.reason);
+  document.querySelector('#history-status').textContent = records.length ? records.length + ' aktarım kayıtlı.' : 'Henüz aktarım yok. İlk hesabınızı yukarıdan taşıyabilirsiniz.';
+}
+async function refresh() {
+  try {
+    records = await api('/api/jobs');
+    const version = JSON.stringify(records);
+    if (version !== historyVersion) { historyVersion = version; renderHistory(); }
+  } catch (error) { document.querySelector('#history-status').textContent = error.message; }
+}
+async function showFiles() {
+  if (!fileCredentials || !selected) throw new Error('Dosya listesi için hesap bilgilerini yeniden girin.');
+  const generation = ++fileGeneration, record = selected.record;
+  const data = await api(`/api/jobs/${record.id}/files?offset=${fileOffset}`, 'POST', fileCredentials);
+  if (generation !== fileGeneration || !fileCredentials || selected?.record.id !== record.id) return;
+  document.querySelector('#file-heading').textContent = ['complete', 'files_complete', 'verification_required'].includes(record.stage) ? 'Hedefte doğrulanan dosyalar' : 'Kaynak dosya listesi';
+  const list = document.querySelector('#file-list'); list.replaceChildren(); list.start = data.offset + 1;
+  for (const entry of data.entries) {
+    const item = element('li'); item.append(element('code', entry.path), element('small', entry.type === 'symlink' ? 'Sembolik bağ' : size(entry.size))); list.append(item);
+  }
+  document.querySelector('#file-status').textContent = `${data.offset + 1}–${Math.min(data.offset + data.entries.length, data.total)} / ${data.total.toLocaleString('tr-TR')} öğe · ${record.source_username || ''}@${record.source_host}`;
+  document.querySelector('#previous-files').disabled = fileOffset === 0;
+  document.querySelector('#next-files').disabled = fileOffset + 100 >= data.total;
+  document.querySelector('#file-section').hidden = false;
 }
 form.addEventListener('submit', async event => {
-  event.preventDefault();
-  const button = document.querySelector('#test');
-  button.disabled = true; results.replaceChildren();
-  status.textContent = 'SSH, rsync, kota ve iki yöndeki dış bağlantı kontrol ediliyor; dosya yazılmıyor…';
-  const body = {};
-  for (const side of ['source', 'target']) {
-    body[side] = {};
-    for (const key of ['host', 'username', 'password', 'port']) {
-      const value = form.elements[`${side}.${key}`].value;
-      body[side][key] = key === 'port' ? Number(value) : value;
+  event.preventDefault(); if (busy) return; busy = true;
+  const body = credentials(); start.disabled = true; form.querySelectorAll('fieldset').forEach(node => node.disabled = true);
+  try {
+    if (selected?.action === 'files') {
+      fileCredentials = body; fileOffset = 0; await showFiles(); message.textContent = 'Dosya listesi açıldı.';
+    } else if (selected) {
+      await api(`/api/jobs/${selected.record.id}/reconnect`, 'POST', body); message.textContent = 'Sunucudaki durum alındı.';
+    } else {
+      message.textContent = 'Bağlantılar ve boş alan kontrol ediliyor. Aktarım listenize ekleniyor…';
+      await api('/api/hosts', 'PUT', {source: body.source.host, target: body.target.host});
+      await api('/api/transfers', 'POST', body);
+      message.textContent = 'Aktarım başladı. Listeden takip edebilir, sıradaki hesabı girebilirsiniz.';
     }
-  }
-  try { render(await api('/api/connections', 'POST', body)); status.textContent = 'Bağlantı testi bitti. PASS bağlantı, aktarım onayı anlamına gelmez.'; }
-  catch (error) { status.textContent = error.message; }
-  finally {
-    for (const side of ['source', 'target']) { body[side].password = ''; form.elements[`${side}.password`].value = ''; }
-    button.disabled = false;
-  }
+    await refresh();
+  } catch (error) { message.textContent = error.message; await refresh(); }
+  finally { clearPasswords(); start.disabled = false; form.querySelectorAll('fieldset').forEach(node => node.disabled = false); busy = false; }
 });
+document.querySelector('#new-transfer').addEventListener('click', () => { if (busy) return; fileGeneration++; selected = null; fileCredentials = null; clearPasswords(); start.textContent = 'Aktarımı başlat →'; document.querySelector('#new-transfer').hidden = true; message.textContent = ''; document.querySelector('#file-section').hidden = true; });
+document.querySelector('#close-files').addEventListener('click', () => { fileGeneration++; fileCredentials = null; document.querySelector('#file-section').hidden = true; });
+for (const [id, step] of [['previous-files', -100], ['next-files', 100]]) document.querySelector('#' + id).addEventListener('click', async () => { fileOffset = Math.max(0, fileOffset + step); try { await showFiles(); } catch (error) { document.querySelector('#file-status').textContent = error.message; } });
+for (const side of ['source', 'target']) for (const key of ['host', 'username']) form.elements[side + '.' + key].addEventListener('input', () => { form.elements[side + '.password'].value = ''; fileCredentials = null; });
+document.querySelector('#refresh-history').addEventListener('click', refresh);
+api('/api/hosts').then(value => { for (const side of ['source', 'target']) if (!form.elements[side + '.host'].value) form.elements[side + '.host'].value = value[side]; }).catch(() => {});
+refresh(); setInterval(refresh, 5000);

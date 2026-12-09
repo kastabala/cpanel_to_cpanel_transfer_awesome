@@ -14,6 +14,7 @@ import time
 import shutil
 import signal
 import zipfile
+import configparser
 
 
 ROOTS = ("public_html", "etc", "mail")
@@ -116,6 +117,11 @@ def prepare(options):
     private_directory(parent, create=True)
     private_directory(JOB, create=True)
     atomic_json(JOB / "selection.json", {"folders": roots})
+    if options.get("identity"):
+        identity = options["identity"]
+        if identity.get("id") != JOB.name or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", identity.get("backup_name", "")):
+            raise RuntimeError("INVALID_BACKUP_IDENTITY")
+        atomic_json(JOB / "backup.json", identity)
     if options.get("worker_code"):
         with open(str(JOB / "worker.py"), "x") as stream:
             stream.write(options["worker_code"])
@@ -219,9 +225,12 @@ def send_archive():
     if sha256(payload) != descriptor["sha256"]:
         raise RuntimeError("SOURCE_ARCHIVE_CHECKSUM_MISMATCH")
     # Descriptor is the readiness marker and is published only after the complete archive.
-    remote_copy_command(["copyto", str(payload), "transfer:" + JOB.name + "/payload.tar.gpg", "--immutable"], "uploading")
-    remote_copy_command(["copyto", str(JOB / "archive.json"), "transfer:" + JOB.name + "/archive.json", "--immutable"], "publishing_archive")
-    return state("uploaded", encrypted_bytes=descriptor["bytes"], archive_sha256=descriptor["sha256"])
+    prefix = backup_prefix()
+    if (JOB / "backup.json").exists():
+        remote_copy_command(["copyto", str(JOB / "backup.json"), prefix + "backup.json", "--immutable"], "indexing_backup")
+    remote_copy_command(["copyto", str(payload), prefix + "payload.tar.gpg", "--immutable"], "uploading")
+    remote_copy_command(["copyto", str(JOB / "archive.json"), prefix + "archive.json", "--immutable"], "publishing_archive")
+    return state("uploaded", encrypted_bytes=descriptor["bytes"], archive_sha256=descriptor["sha256"], backup_folder_id=backup_folder_id())
 
 
 def receive_archive():
@@ -230,7 +239,7 @@ def receive_archive():
     while not descriptor_path.exists():
         if (JOB / "stop.requested").exists():
             raise RuntimeError("STOP_REQUESTED")
-        command = [rclone_binary(), "--config", str(JOB / "rclone.conf"), "copyto", "transfer:" + JOB.name + "/archive.json", str(JOB / "archive.json.part"), "--retries", "1", "--low-level-retries", "1"]
+        command = [rclone_binary(), "--config", str(JOB / "rclone.conf"), "copyto", backup_prefix() + "archive.json", str(JOB / "archive.json.part"), "--retries", "1", "--low-level-retries", "1"]
         result = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
         if result.returncode == 0:
             descriptor = json.loads((JOB / "archive.json.part").read_text())
@@ -245,10 +254,66 @@ def receive_archive():
         time.sleep(10)
     payload = JOB / "payload.tar.gpg"
     if not payload.exists():
-        remote_copy_command(["copyto", "transfer:" + JOB.name + "/payload.tar.gpg", str(JOB / "payload.tar.gpg.part")], "downloading")
+        remote_copy_command(["copyto", backup_prefix() + "payload.tar.gpg", str(JOB / "payload.tar.gpg.part")], "downloading")
         os.replace(str(JOB / "payload.tar.gpg.part"), str(payload))
     stage_archive()
     return publish()
+
+
+def backup_prefix():
+    identity = json.loads((JOB / "backup.json").read_text()) if (JOB / "backup.json").exists() else {}
+    name = identity.get("backup_name", JOB.name)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", name):
+        raise RuntimeError("INVALID_BACKUP_NAME")
+    return "transfer:" + name + "/"
+
+
+def drive_config():
+    configuration = configparser.ConfigParser(interpolation=None)
+    configuration.read(str(JOB / "rclone.conf"))
+    remote = configuration["transfer"]
+    if remote.get("scope") != "drive.file":
+        raise RuntimeError("UNEXPECTED_DRIVE_SCOPE")
+    return {"client_id": remote["client_id"], "client_secret": remote["client_secret"],
+            "token": json.loads(remote["token"]), "folder": {"id": remote["root_folder_id"]}}
+
+
+def file_list(options):
+    entries = [entry for entry in json.loads((JOB / "manifest.json").read_text())["entries"] if entry["type"] != "directory"]
+    offset = max(0, int(options.get("offset", 0)))
+    return {"total": len(entries), "offset": offset, "entries": entries[offset:offset + 100]}
+
+
+def backup_folder_id():
+    try:
+        result = subprocess.run([rclone_binary(), "--config", str(JOB / "rclone.conf"), "lsjson", "transfer:", "--dirs-only", "--max-depth", "1"],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+        if result.returncode:
+            return None
+        folders = json.loads(result.stdout)
+        if not isinstance(folders, list):
+            return None
+        name = backup_prefix()[len("transfer:"):-1]
+        return next((item["ID"] for item in folders if isinstance(item, dict) and item.get("Name") == name), None)
+    except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+        return None
+
+
+def index_existing_backup(options):
+    identity = options["identity"]
+    if identity.get("id") != JOB.name or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", identity.get("backup_name", "")):
+        raise RuntimeError("INVALID_BACKUP_IDENTITY")
+    result = subprocess.run([rclone_binary(), "--config", str(JOB / "rclone.conf"), "cat", "transfer:archive.json"],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    descriptor = json.loads(result.stdout)
+    if result.returncode or descriptor.get("job") != JOB.name:
+        raise RuntimeError("EXISTING_DRIVE_BACKUP_IDENTITY_MISMATCH")
+    atomic_json(JOB / "backup.json", identity)
+    prefix = backup_prefix()
+    for filename in ("payload.tar.gpg", "archive.json"):
+        remote_copy_command(["moveto", "transfer:" + filename, prefix + filename, "--immutable"], "indexing_backup")
+    remote_copy_command(["copyto", str(JOB / "backup.json"), prefix + "backup.json", "--immutable"], "indexing_backup")
+    return state("uploaded", encrypted_bytes=descriptor["bytes"], archive_sha256=descriptor["sha256"], backup_folder_id=backup_folder_id())
 
 
 def preflight(options):
@@ -630,13 +695,13 @@ def target_path(relative):
 
 
 def approve_mail_format(options):
-    """A narrowly approved metadata replacement, only on a still-empty target mail account."""
+    """Back up and align the storage marker only on a verified empty target account."""
     manifest = staged_manifest()
     source = JOB / "staging/mail/mailbox_format.cpanel"
     target = target_path("mail/mailbox_format.cpanel")
     source_format = source.read_text().strip()
     target_format = target.read_text().strip()
-    if source_format != "mdbox" or target_format != "maildir" or target.is_symlink():
+    if source_format not in ("mdbox", "maildir") or target_format not in ("mdbox", "maildir") or source_format == target_format or target.is_symlink():
         raise RuntimeError("UNEXPECTED_MAIL_FORMAT_CHANGE")
     if sha256(target) != options.get("expected_target_sha256"):
         raise RuntimeError("TARGET_MAIL_FORMAT_CHANGED")
@@ -840,7 +905,7 @@ def main():
     if os.getuid() == 0 or not re.fullmatch(r"[a-f0-9]{24}", identifier):
         raise RuntimeError("INVALID_JOB_IDENTITY")
     JOB = HOME / ".cpanel-migration" / identifier
-    options = json.load(sys.stdin) if action in ("prepare", "import-key", "preflight", "configure-drive", "capacity", "approve-mail-format") else {}
+    options = json.load(sys.stdin) if action in ("prepare", "import-key", "preflight", "configure-drive", "capacity", "approve-mail-format", "files", "index-backup") else {}
     if action == "preflight":
         result = preflight(options)
     elif action == "capacity":
@@ -852,12 +917,18 @@ def main():
         private_directory(HOME / ".cpanel-migration")
         private_directory(JOB)
         job_lock = open(str(JOB / "worker.lock"), "a")
-        if action not in ("status", "stop"):
+        if action not in ("status", "stop", "files", "drive-config"):
             try:
                 fcntl.flock(job_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print(json.dumps({"stage": "busy"}))
                 return
+        if action in ("receive", "publish"):
+            account_lock = open(str(HOME / ".cpanel-migration" / "publication.lock"), "a")
+            try:
+                fcntl.flock(account_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise RuntimeError("TARGET_ACCOUNT_BUSY")
         if action == "keygen": result = keygen()
         elif action == "import-key": result = import_key(options)
         elif action == "archive": result = archive()
@@ -866,15 +937,27 @@ def main():
         elif action == "install-rclone": result = install_rclone()
         elif action == "configure-drive": result = configure_drive(options)
         elif action == "send": result = send_archive()
-        elif action == "receive": result = receive_archive()
+        elif action == "receive":
+            state("waiting_for_source")
+            result = receive_archive()
         elif action == "publication-plan": result = publication_plan()
         elif action == "mail-status": result = mail_status()
+        elif action == "files": result = file_list(options)
+        elif action == "drive-config": result = drive_config()
+        elif action == "index-backup": result = index_existing_backup(options)
         elif action == "approve-mail-format": result = approve_mail_format(options)
         elif action == "publish": result = publish()
         elif action == "stop":
             (JOB / "stop.requested").touch(mode=0o600, exist_ok=True)
             result = {"stage": "stop_requested"}
-        elif action == "status": result = json.loads((JOB / "status.json").read_text())
+        elif action == "status":
+            result = json.loads((JOB / "status.json").read_text())
+            try:
+                fcntl.flock(job_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result["worker_running"] = False
+                fcntl.flock(job_lock.fileno(), fcntl.LOCK_UN)
+            except BlockingIOError:
+                result["worker_running"] = True
         else: raise RuntimeError("UNKNOWN_JOB_ACTION")
     print(json.dumps(result))
 
@@ -884,7 +967,8 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         code = str(error) if isinstance(error, RuntimeError) else type(error).__name__
-        if JOB is not None and JOB.is_dir() and not JOB.is_symlink():
+        read_only = len(sys.argv) > 1 and sys.argv[1] in ("status", "files", "drive-config", "publication-plan", "preflight", "capacity", "mail-status")
+        if not read_only and JOB is not None and JOB.is_dir() and not JOB.is_symlink():
             state("blocked", error=code)
         print(json.dumps({"stage": "blocked", "error": code}))
         sys.exit(1)

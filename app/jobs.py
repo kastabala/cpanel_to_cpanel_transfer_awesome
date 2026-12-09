@@ -3,8 +3,8 @@ from concurrent.futures import ThreadPoolExecutor
 import datetime
 import json
 from pathlib import Path
-import secrets
 import shlex
+import time
 
 import paramiko
 
@@ -40,13 +40,13 @@ def call(client, action, identifier, options=None, timeout=240):
         if not isinstance(code, str) or not code.replace("_", "").isalnum() or len(code) > 100:
             code = "REMOTE_ACTION_FAILED"
         raise RuntimeError(code)
-    if result.get("stage") in ("blocked", "busy"):
+    if action != "status" and result.get("stage") in ("blocked", "busy"):
         raise RuntimeError(result.get("error", "REMOTE_JOB_BUSY"))
     return result
 
 
-def prepare(body, google):
-    identifier = secrets.token_hex(12)
+def prepare(body, google, record):
+    identifier = record["id"]
     source = target = None
     try:
         source, target = connect(body.source), connect(body.target)
@@ -64,7 +64,8 @@ def prepare(body, google):
         call(source, "capacity", identifier, {"bytes": inventory["bytes"] + overhead, "inodes": 40})
         call(target, "capacity", identifier, {"bytes": 3 * inventory["bytes"] + overhead, "inodes": 2 * inventory["entries"] + 40})
         for client in (source, target):
-            call(client, "prepare", identifier, {"folders": body.folders, "worker_code": WORKER})
+            identity = {key: record[key] for key in ("id", "backup_name", "source_host", "target_host", "source_username", "target_username", "source_port", "target_port", "created_at", "folders")}
+            call(client, "prepare", identifier, {"folders": body.folders, "worker_code": WORKER, "identity": identity})
         recipient = call(target, "keygen", identifier)
         call(source, "import-key", identifier, recipient)
         token = google["token"].copy()
@@ -74,9 +75,9 @@ def prepare(body, google):
         for client in (source, target):
             call(client, "install-rclone", identifier, timeout=300)
             call(client, "configure-drive", identifier, configuration)
-        return {"id": identifier, "stage": "prepared", "bytes": inventory["bytes"],
+        return dict(record, **{"id": identifier, "stage": "prepared", "bytes": inventory["bytes"],
                 "files": inventory["files"], "entries": inventory["entries"], "folders": body.folders,
-                "source_host": body.source.host, "target_host": body.target.host}
+                "source_host": body.source.host, "target_host": body.target.host})
     finally:
         if source: source.close()
         if target: target.close()
@@ -86,12 +87,49 @@ def launch(endpoint, identifier, action):
     client = connect(endpoint)
     try:
         # setsid creates a separate session; stdin/stdout/stderr never retain the control channel.
-        script = "import os,subprocess,json; from pathlib import Path; p=Path.home()/'.cpanel-migration'/" + repr(identifier) + "; log=open(str(p/'worker.log'),'ab'); process=subprocess.Popen(['python3',str(p/'worker.py')," + repr(action) + "," + repr(identifier) + "],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True); print(json.dumps({'pid':process.pid}))"
+        script = """import os,subprocess,json,fcntl,time
+from pathlib import Path
+p=Path.home()/'.cpanel-migration'/IDENTIFIER
+lock=open(str(p/'launch.lock'),'a')
+fcntl.flock(lock.fileno(),fcntl.LOCK_EX)
+worker=open(str(p/'worker.lock'),'a')
+try:
+    fcntl.flock(worker.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+except BlockingIOError:
+    print(json.dumps({'running':True}))
+else:
+    fcntl.flock(worker.fileno(),fcntl.LOCK_UN)
+    log=open(str(p/'worker.log'),'ab')
+    process=subprocess.Popen(['python3',str(p/'worker.py'),ACTION,IDENTIFIER],stdin=subprocess.DEVNULL,stdout=log,stderr=log,start_new_session=True)
+    deadline=time.monotonic()+15
+    while process.poll() is None:
+        try:
+            fcntl.flock(worker.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)
+            fcntl.flock(worker.fileno(),fcntl.LOCK_UN)
+        except BlockingIOError:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError('WORKER_LOCK_NOT_CONFIRMED')
+        time.sleep(0.05)
+    print(json.dumps({'pid':process.pid}))
+""".replace("IDENTIFIER", repr(identifier)).replace("ACTION", repr(action))
         stdin, stdout, stderr = client.exec_command("python3 -c " + shlex.quote(script), timeout=20)
         stdin.close()
         result = json.loads(stdout.read(4096))
-        if stdout.channel.recv_exit_status() or not result.get("pid"):
+        if stdout.channel.recv_exit_status() or not (result.get("pid") or result.get("running")):
             raise RuntimeError("DETACHED_WORKER_START_FAILED")
+        deadline = time.monotonic() + 20
+        while True:
+            current = call(client, "status", identifier)
+            if current.get("stage") in ("blocked", "publication_blocked"):
+                raise RuntimeError("REMOTE_WORKER_BLOCKED")
+            if current.get("worker_running") and current.get("stage") not in ("prepared", "drive_connection"):
+                break
+            if current.get("stage") in ("complete", "uploaded"):
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError("WORKER_READINESS_NOT_CONFIRMED")
+            time.sleep(0.2)
         return result
     finally:
         client.close()
@@ -125,6 +163,22 @@ def mail_status(endpoint, identifier):
     client = connect(endpoint)
     try:
         return call(client, "mail-status", identifier)
+    finally:
+        client.close()
+
+
+def restore_drive(endpoint, identifier):
+    client = connect(endpoint)
+    try:
+        return call(client, "drive-config", identifier)
+    finally:
+        client.close()
+
+
+def file_list(endpoint, identifier, offset=0):
+    client = connect(endpoint)
+    try:
+        return call(client, "files", identifier, {"offset": offset})
     finally:
         client.close()
 

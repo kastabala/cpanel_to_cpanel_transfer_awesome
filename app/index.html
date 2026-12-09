@@ -1,43 +1,11 @@
 <!doctype html>
-<html lang="tr">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="csrf-token" content="__TOKEN__">
-  <title>cPanel Aktarım</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
-</head>
-<body>
-<main>
-  <header><span class="tag">YEREL PANEL · TEK HESAP</span><h1>cPanel Aktarım</h1><p>Sunucu → şifreli Google Drive arşivi → sunucu · Kullanıcı adı ve şifreler kalıcı olarak saklanmaz.</p></header>
-  <form id="connections" autocomplete="off">
-    <div class="servers">
-      <fieldset><legend>01 · Kaynak sunucu</legend>
-        <label>Sunucu adresi<input name="source.host" placeholder="kaynak.example.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label>
-        <label>cPanel kullanıcı adı<input name="source.username" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-        <label>cPanel şifresi<input name="source.password" type="password" required maxlength="4096" autocomplete="off"></label>
-        <details><summary>SSH bağlantı noktası</summary><label>SSH portu<input name="source.port" type="number" min="1" max="65535" value="22" required></label></details>
-      </fieldset>
-      <fieldset><legend>02 · Hedef sunucu</legend>
-        <label>Sunucu adresi<input name="target.host" placeholder="hedef.example.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label>
-        <label>cPanel kullanıcı adı<input name="target.username" required maxlength="128" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-        <label>cPanel şifresi<input name="target.password" type="password" required maxlength="4096" autocomplete="off"></label>
-        <details><summary>SSH bağlantı noktası</summary><label>SSH portu<input name="target.port" type="number" min="1" max="65535" value="22" required></label></details>
-      </fieldset>
-    </div>
-    <div class="address-actions"><button id="save" type="button" class="secondary">Adresleri kaydet</button><button id="clear" type="button" class="secondary">Kayıtlı adresleri temizle</button><span id="saved" role="status"></span></div>
-    <section><h2>Aktarım kapsamı</h2><div class="folders"><label><input type="checkbox" name="folder" value="public_html" checked> public_html</label><label><input type="checkbox" name="folder" value="etc" checked> etc</label><label><input type="checkbox" name="folder" value="mail" checked> mail</label></div><p class="muted">Hedefteki mevcut veriler korunacak. MySQL, WHM, root ve DNS işlemleri kapsam dışıdır.</p></section>
-    <div class="actions"><button id="test" type="submit">Bağlantıları test et</button></div>
-  </form>
-  <section class="notice"><strong>Güvenli aktarım</strong><p>Dosya içerikleri bu cihazdan geçmez. Arşiv kaynakta şifrelenir, Drive üzerinden hedefte ayrı bir alana alınır ve dosya özetleri doğrulanır. Sunucudaki işler panel bağlantısından bağımsız çalışır. Mevcut hedef klasörlere yayınlama ve posta hesabı doğrulaması ayrı bir adımdır; arşivin gelmesi aktarımın tamamlandığı anlamına gelmez.</p><p>SSH sunucu kimliği mevcut güvenilmiş anahtar kayıtlarıyla doğrulanır. Bilinmeyen veya değişmiş anahtar otomatik kabul edilmez.</p></section>
-  <section><h2>Google Drive bağlantısı</h2><p>Yalnızca uygulamanın oluşturduğu dosyalara erişilir. Google erişim bilgileri bu panelde kalıcı saklanmaz.</p>
-    <details><summary>Google bağlantısını kur</summary><form id="drive-client" autocomplete="off"><label>OAuth istemci kimliği<input name="client_id" required autocomplete="off" spellcheck="false"></label><label>OAuth istemci sırrı<input name="client_secret" type="password" required autocomplete="off"></label><button type="submit">Google bağlantısını hazırla</button></form></details>
-    <p id="drive-status" role="status">Google bağlantısı kontrol ediliyor.</p><a id="drive-auth" hidden>Google ile bağlan</a><button id="drive-folder" type="button" hidden>Aktarım alt klasörünü oluştur</button>
-  </section>
-  <section><h2>Pilot aktarım</h2><p>Yukarıdaki iki hesabın giriş bilgileri yalnızca işlem sırasında kullanılır. Aktarım hedefte doğrulanır ve çakışma yoksa üç klasöre yayınlanır.</p><button id="prepare-job" type="button">Yalnızca ön kontrol yap</button><label>Aktarım kimliği<input id="job-id" autocomplete="off" spellcheck="false" maxlength="24"></label><button id="start-job" type="button">Aktarımı başlat</button><button id="job-status-button" type="button">Durumu tekrar al</button><button id="stop-job" type="button">Durdur</button><p id="job-status" role="status">Henüz aktarım hazırlanmadı.</p><pre id="job-progress"></pre></section>
-  <section><h2>Hedefe yayınlama</h2><p>Önce çakışmalar kontrol edilir. Farklı bir mevcut dosyanın üzerine yazılmaz. Posta hesapları hedef cPanel’in kendi kullanıcı kimliğiyle oluşturulur; kaynak şifre özeti korunur.</p><button id="publication-plan" type="button">Çakışmaları ve posta hesaplarını kontrol et</button><button id="publish-job" type="button">Doğrulanan dosyaları hedefe yayınla</button><button id="verify-mail" type="button">Posta klasörlerini ve mesaj sayılarını doğrula</button></section>
-  <section aria-live="polite" aria-atomic="false"><h2>Bağlantı sonuçları</h2><p id="status" role="status">Henüz test yapılmadı.</p><div id="results"></div></section>
-</main>
-</body>
-</html>
+<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="csrf-token" content="__TOKEN__"><title>cPanel Aktarım</title><link rel="stylesheet" href="/static/style.css"><script src="/static/app.js" defer></script></head>
+<body><main>
+<header class="page-header"><div><span class="tag">CPANEL AKTARIM</span><h1>Hesaplarınızı kolayca taşıyın.</h1><p>Kaynak ve hedef bilgilerini girin. Aktarımı biz takip edelim.</p></div><a href="/settings">Teknik ayarlar</a></header>
+<form id="transfer-form" autocomplete="off"><div class="servers">
+<fieldset><legend>Kaynak sunucu</legend><label>Sunucu adresi<input name="source.host" placeholder="kaynak.sunucu.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label><label>Kullanıcı adı<input name="source.username" required maxlength="64" autocapitalize="none" spellcheck="false" autocomplete="off"></label><label>Şifre<input name="source.password" type="password" required autocomplete="off" maxlength="4096"></label><input name="source.port" type="hidden" value="22"></fieldset>
+<fieldset><legend>Hedef sunucu</legend><label>Sunucu adresi<input name="target.host" placeholder="hedef.sunucu.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label><label>Kullanıcı adı<input name="target.username" required maxlength="64" autocapitalize="none" spellcheck="false" autocomplete="off"></label><label>Şifre<input name="target.password" type="password" required autocomplete="off" maxlength="4096"></label><input name="target.port" type="hidden" value="22"></fieldset>
+</div><div class="start-bar"><p>public_html, etc ve mail aktarılır. Şifreler kaydedilmez.</p><div><button id="new-transfer" type="button" class="secondary" hidden>Yeni aktarım</button><button id="start" type="submit">Aktarımı başlat →</button></div></div><p id="form-status" role="status"></p></form>
+<section class="history-section"><div class="section-header"><div><h2>Aktarımlar</h2><p class="muted">Tüm hesaplar, durumları ve yedekleri tek listede.</p></div><button id="refresh-history" type="button" class="secondary">Yenile</button></div><p id="history-status" role="status"></p><div class="table-scroll"><table class="history-table"><thead><tr><th scope="col">Kaynak hesap</th><th scope="col">Hedef hesap</th><th scope="col">Durum</th><th scope="col">Yedek</th><th scope="col">İşlemler</th></tr></thead><tbody id="history"></tbody></table></div></section>
+<section id="file-section" hidden><div class="section-header"><h2 id="file-heading">Dosya listesi</h2><button id="close-files" class="secondary" type="button">Kapat</button></div><p id="file-status" role="status"></p><ol id="file-list"></ol><div class="file-pagination"><button id="previous-files" type="button" class="secondary">Önceki</button><button id="next-files" type="button" class="secondary">Sonraki</button></div></section>
+</main></body></html>
