@@ -1,5 +1,7 @@
-@layer ui-sdk, theme, base, components, utilities;
+@import "@ui-sdk/core/layer.css";
+@layer theme, base, components, utilities;
 @import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/preflight.css" layer(base);
 @import "tailwindcss/utilities.css" layer(utilities);
 @import "tw-animate-css";
 
@@ -26,4 +28,221 @@
 
 :root {
   --radius: 0.5rem;
+}
+
+@layer base {
+  * {
+    border-color: var(--color-border);
+  }
+
+  body {
+    margin: 0;
+    background: var(--color-canvas);
+    color: var(--color-foreground);
+    font-family: system-ui, sans-serif;
+    font-size: 0.875rem;
+  }
+
+  h1 {
+    font-size: clamp(1.65rem, 2.3vw, 2rem);
+    font-weight: 720;
+    line-height: 1.2;
+    letter-spacing: -0.035em;
+  }
+
+  h2 {
+    font-size: 1.125rem;
+    font-weight: 650;
+    line-height: 1.35;
+    letter-spacing: -0.015em;
+  }
+
+  a:focus-visible {
+    outline: 2px solid var(--color-ring);
+    outline-offset: 2px;
+  }
+}
+
+@theme inline {
+  --color-canvas: #f3f7fc;
+  --color-status-success: #12623e;
+  --color-status-success-bg: #e5f5ec;
+  --color-status-warning: #82490a;
+  --color-status-warning-bg: #fff2d2;
+  --color-status-error-bg: #fbe9ed;
+}
+
+:root {
+  --panel-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.panel-width {
+  width: min(100% - 2rem, 73rem);
+  margin-inline: auto;
+}
+
+nav [aria-current="page"] {
+  color: var(--color-accent-foreground);
+  background: var(--color-accent);
+}
+
+[data-slot="card"] {
+  border-radius: var(--radius);
+  box-shadow: 0 0 0 1px var(--color-border);
+}
+
+.connection-fields {
+  gap: 0.875rem;
+}
+
+.connection-fields [data-slot="field"] {
+  gap: 0.375rem;
+}
+
+.connection-fields [data-slot="input"] {
+  height: 2.375rem;
+  background: var(--color-background);
+}
+
+button[aria-disabled="true"] { opacity: 0.6; }
+
+.scope-option {
+  min-height: 2.25rem;
+  cursor: pointer;
+}
+
+.history-table {
+  table-layout: fixed;
+}
+
+.history-table :is(th, td) {
+  padding: 0.75rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.history-table :is(th, td):nth-child(3) {
+  width: 27%;
+}
+
+.history-table :is(th, td):last-child {
+  width: 25%;
+}
+
+.history-mobile-label {
+  display: none;
+}
+
+.break-text {
+  overflow-wrap: anywhere;
+}
+
+.file-dialog[data-panel-motion] {
+  width: min(100% - 2rem, 47rem);
+  max-width: none;
+}
+
+.file-list {
+  min-height: 0;
+  max-height: min(50dvh, 28rem);
+  overflow: auto;
+  list-style: decimal inside;
+  overscroll-behavior: contain;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.file-list li {
+  padding: 0.5rem 0.75rem;
+}
+
+.file-list li > div {
+  display: inline-flex;
+  vertical-align: top;
+  width: calc(100% - 4rem);
+}
+
+.file-list li + li {
+  border-top: 1px solid var(--color-border);
+}
+
+.job-details {
+  width: 100%;
+  max-height: 22rem;
+  overflow: auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-muted);
+  padding: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+[data-tone="success"] { background: var(--color-status-success-bg); color: var(--color-status-success); }
+[data-tone="warning"] { background: var(--color-status-warning-bg); color: var(--color-status-warning); }
+[data-tone="error"] { background: var(--color-status-error-bg); color: var(--color-destructive); }
+[data-tone="info"] { background: var(--color-accent); color: var(--color-accent-foreground); }
+
+@media (min-width: 48rem) {
+  .connection-fields-inline > [data-slot="field"] {
+    display: grid;
+    grid-template-columns: 7rem minmax(0, 1fr);
+    align-items: center;
+    gap: 0.625rem;
+  }
+}
+
+@media (max-width: 47.999rem) {
+  .history-table :is(tbody, tr, td) {
+    display: block;
+    width: auto;
+  }
+
+  .history-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .history-table tr {
+    padding-block: 0.375rem;
+  }
+
+  .history-table td:nth-child(n) {
+    display: grid;
+    grid-template-columns: 4rem minmax(0, 1fr);
+    gap: 0.75rem;
+    width: auto;
+    padding-block: 0.45rem;
+  }
+
+  .history-mobile-label {
+    display: block;
+    color: var(--color-muted-foreground);
+    font-size: 0.75rem;
+    font-weight: 600;
+  }
+}
+
+@media (pointer: coarse) {
+  input[data-slot="input"] { font-size: 1rem; }
+  button[data-slot="button"], .scope-option { min-height: 2.75rem; }
+}
+
+@keyframes panel-dialog-in {
+  from { opacity: 0; scale: 0.98; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [data-panel-motion="pointer"][data-open] {
+    animation: panel-dialog-in 180ms var(--panel-ease-out) both;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="spinner"], [data-panel-motion] { animation: none; }
+  [data-slot="button"], [data-slot="input"] { transition: none; }
 }

@@ -966,7 +966,20 @@ async def local_only(request: Request, call_next):
         if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), TOKEN):
             return JSONResponse({"detail": "Paneli yenileyin.", "code": "csrf_expired"}, status_code=403)
     response = await call_next(request)
-    response.headers.update({"Cache-Control": "no-store", "X-CSRF-Token": TOKEN, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+    style_nonce = getattr(request.state, "style_nonce", None)
+    style_policy = "style-src 'self'"
+    if style_nonce:
+        style_policy += f" 'nonce-{style_nonce}'"
+    response.headers.update({
+        "Cache-Control": "no-store",
+        "X-CSRF-Token": TOKEN,
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": (
+            f"default-src 'self'; script-src 'self'; {style_policy}; connect-src 'self'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        ),
+    })
     return response
 
 
@@ -982,15 +995,23 @@ def health():
     return {"status": "ok"}
 
 
+def render_panel(request: Request, template: str) -> str:
+    # UI SDK generates styles for modal focus and hidden component states.
+    nonce = secrets.token_urlsafe(24)
+    request.state.style_nonce = nonce
+    return Path(__file__).with_name(template).read_text().replace(
+        "__TOKEN__", TOKEN
+    ).replace("__STYLE_NONCE__", nonce)
+
+
 @app.get("/", response_class=HTMLResponse)
-def index():
-    return Path(__file__).with_name("index.html").read_text().replace("__TOKEN__", TOKEN)
+def index(request: Request):
+    return render_panel(request, "index.html")
 
 
 @app.get("/settings", response_class=HTMLResponse)
-def settings_page():
-    return Path(__file__).with_name("settings.html").read_text().replace("__TOKEN__", TOKEN)
-
+def settings_page(request: Request):
+    return render_panel(request, "settings.html")
 
 @app.get("/api/hosts")
 def get_hosts():
