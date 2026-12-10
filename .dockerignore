@@ -2,3 +2,7 @@
 !requirements.txt
 !app/
 !app/**
+app/static/sdk/
+!frontend/
+!frontend/**
+frontend/node_modules/

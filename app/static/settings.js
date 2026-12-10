@@ -1,5 +1,5 @@
 const form = document.querySelector('#connections');
-const token = document.querySelector('meta[name=csrf-token]').content;
+const api = panelApi;
 const saved = document.querySelector('#saved');
 const status = document.querySelector('#status');
 const results = document.querySelector('#results');
@@ -114,12 +114,6 @@ document.querySelector('#verify-mail').addEventListener('click', async () => {
   catch (error) { jobStatus.textContent = error.message; }
 });
 
-async function api(path, method = 'GET', body) {
-  const response = await fetch(path, {method, headers: {'Content-Type': 'application/json', 'X-CSRF-Token': token}, body: body === undefined ? undefined : JSON.stringify(body)});
-  const data = await response.json();
-  if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'İşlem başarısız.');
-  return data;
-}
 async function save(clear = false) {
   if (saving) return;
   saving = true;

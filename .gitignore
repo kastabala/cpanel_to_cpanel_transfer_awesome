@@ -4,3 +4,5 @@ __pycache__/
 .env*
 data/
 .DS_Store
+frontend/node_modules/
+app/static/sdk/

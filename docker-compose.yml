@@ -2,10 +2,17 @@ name: cpanel-migration-mvp
 services:
   app:
     build: .
+    environment:
+      MIGRATION_SSH_PROXY_URL: ${MIGRATION_SSH_PROXY_URL:-}
+      MIGRATION_SSH_PROXY_HOSTS: ${MIGRATION_SSH_PROXY_HOSTS:-}
+      MIGRATION_SSH_PROXY_COMPACT_KEX: ${MIGRATION_SSH_PROXY_COMPACT_KEX:-}
+      CREDENTIAL_KEY_DIR: /credential-key
     ports:
       - "127.0.0.1:8090:8090"
+      - "127.0.0.1:8091:8090"
     volumes:
       - settings:/data
+      - credential-key:/credential-key
     read_only: true
     tmpfs:
       - /tmp:size=16m,mode=1777
@@ -21,3 +28,4 @@ services:
       retries: 3
 volumes:
   settings:
+  credential-key:

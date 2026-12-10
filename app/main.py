@@ -10,17 +10,19 @@ import secrets
 import shlex
 import socket
 import threading
+import tempfile
 import time
 import datetime
 
 import paramiko
 import httpx
-from . import jobs
+from . import connection_store, jobs
+from .drive_worker import archive_retry_allowed
 from .drive_control import connection as google_connection
 from .drive_control import router as drive_router
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
@@ -31,6 +33,7 @@ LOCK = threading.Lock()
 PROBE_LOCK = asyncio.Lock()
 ACTIVE = {}
 MONITORS = {}
+RESUME_CONNECTIONS = {}
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 app.include_router(drive_router)
 
@@ -138,6 +141,60 @@ def persist_job(job):
         os.replace(temporary, path)
 
 
+def pending_worker_sides(record):
+    return [side for side, state in (record.get("last_status") or {}).items()
+            if side in ("source", "target") and state.get("worker_running") is True
+            and state.get("stage") not in ("complete", "uploaded", "blocked", "publication_blocked")]
+
+
+def cached_connection(record):
+    saved = job_connection(record["id"])
+    if saved is not None:
+        return saved
+    for body in [*ACTIVE.values(), *(entry[0] for entry in RESUME_CONNECTIONS.values())]:
+        if all(getattr(body, side).host == record.get(side + "_host")
+               and getattr(body, side).username == record.get(side + "_username")
+               and getattr(body, side).port == record.get(side + "_port", 22) for side in ("source", "target")):
+            return body
+    return None
+
+
+def save_connection(identifier, body):
+    data = {}
+    for side in ("source", "target"):
+        endpoint = getattr(body, side)
+        data[side] = {
+            "host": endpoint.host, "port": endpoint.port, "username": endpoint.username,
+            "password": endpoint.password.get_secret_value(),
+        }
+    try:
+        connection_store.save(job_path(identifier).with_suffix(".connection"), identifier, data)
+    except (OSError, ValueError):
+        raise HTTPException(409, "Yerel şifre kasasına yazılamadı.") from None
+
+
+def job_connection(identifier):
+    reservation = RESUME_CONNECTIONS.get(identifier)
+    data = connection_store.read(job_path(identifier).with_suffix(".connection"), identifier)
+    if data is None:
+        return reservation[0] if reservation else None
+    try:
+        body = Connections.model_validate(data)
+        load_job(identifier, body)
+    except (ValueError, HTTPException):
+        return None
+    return body
+
+
+def get_job_connection(identifier, body):
+    if body is not None:
+        return body
+    restored = job_connection(identifier)
+    if restored is None:
+        raise HTTPException(409, "Bu aktarım için kayıtlı bağlantı bulunamadı. Şifreleri bir kez girin.")
+    return restored
+
+
 @app.get("/api/jobs")
 def saved_jobs():
     result = []
@@ -154,9 +211,12 @@ def saved_jobs():
                     or any(job.get(key) is not None and not isinstance(job[key], (int, float)) for key in ("created_at", "updated_at"))):
                 raise ValueError("invalid history")
             item = {key: job[key] for key in ("id", "stage", "source_host", "target_host")}
-            for key in ("folders", "source_username", "target_username", "source_port", "target_port", "created_at", "updated_at", "backup_name", "drive_folder_id", "drive_backup_id", "bytes", "files", "last_status", "last_error", "connection_error"):
+            for key in ("folders", "source_username", "target_username", "source_port", "target_port", "created_at", "updated_at", "last_checked_at", "backup_name", "drive_folder_id", "drive_backup_id", "bytes", "files", "last_status", "last_error", "connection_error", "target_cleanup"):
                 if key in job: item[key] = job[key]
             item["monitoring"] = job["id"] in ACTIVE
+            item["resume_ready"] = job_connection(job["id"]) is not None
+            if not item["monitoring"] and pending_worker_sides(job):
+                item["delete_needs_connection"] = cached_connection(job) is None
             if "mail_verification" in job:
                 item["mail_verification"] = job["mail_verification"]
             result.append(item)
@@ -209,9 +269,13 @@ async def ensure_drive(body):
             google_connection.update(validated)
             return validated
     for previous in saved_jobs():
-        if previous["source_host"] == body.source.host and previous.get("source_username") == body.source.username:
+        for side in ("target", "source"):
+            endpoint = getattr(body, side)
+            if (previous[side + "_host"] != endpoint.host or previous.get(side + "_username") != endpoint.username
+                    or previous.get(side + "_port", 22) != endpoint.port):
+                continue
             try:
-                restored = await asyncio.to_thread(jobs.restore_drive, body.source, previous["id"])
+                restored = await asyncio.to_thread(jobs.restore_drive, endpoint, previous["id"])
                 validated = await validate_drive(restored)
             except Exception:
                 continue
@@ -221,6 +285,116 @@ async def ensure_drive(body):
     raise HTTPException(409, "Yedekleme bağlantısı hazır değil. Teknik ayarlardan bağlantıyı tamamlayın.")
 
 
+async def trash_transfer_backup(record):
+    parent = record.get("drive_folder_id")
+    backup = record.get("drive_backup_id")
+    if not parent and not backup:
+        return
+    name = record.get("backup_name", "")
+    if (not isinstance(parent, str) or not re.fullmatch(r"[\w-]+", parent, re.ASCII)
+            or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", name)
+            or not name.endswith("_" + record["id"])):
+        raise HTTPException(409, "Drive yedeği bu aktarımla güvenli biçimde eşleştirilemedi.")
+    drive = await validate_drive(google_connection)
+    if drive["folder"]["id"] != parent:
+        raise HTTPException(409, "Bu aktarımın Drive klasörüne teknik ayarlardan bağlanın.")
+    headers = {"Authorization": "Bearer " + drive["token"]["access_token"]}
+    url = "https://www.googleapis.com/drive/v3/files"
+    try:
+        async with httpx.AsyncClient(timeout=30, headers=headers) as client:
+            if backup:
+                if not isinstance(backup, str) or backup == parent or not re.fullmatch(r"[\w-]+", backup, re.ASCII):
+                    raise HTTPException(409, "Drive yedek kimliği geçersiz.")
+                result = await client.get(url + "/" + backup, params={"fields": "id,name,parents,mimeType,trashed"})
+                result.raise_for_status()
+                items = [result.json()]
+            else:
+                result = await client.get(url, params={
+                    "q": f"'{parent}' in parents and name = '{name}' and trashed = false",
+                    "fields": "nextPageToken,incompleteSearch,files(id,name,parents,mimeType,trashed)",
+                })
+                result.raise_for_status()
+                found = result.json()
+                if found.get("nextPageToken") or found.get("incompleteSearch"):
+                    raise HTTPException(409, "Drive yedeği tekil olarak doğrulanamadı.")
+                items = found["files"]
+                if not items:
+                    return
+            if len(items) != 1:
+                raise HTTPException(409, "Drive yedeği tekil olarak doğrulanamadı.")
+            item = items[0]
+            key = item["id"]
+            if (not re.fullmatch(r"[\w-]+", key, re.ASCII) or key == parent or (backup and key != backup)
+                    or item["name"] != name or parent not in item["parents"]
+                    or item["mimeType"] != "application/vnd.google-apps.folder"):
+                raise HTTPException(409, "Drive yedeği bu aktarımla eşleşmiyor.")
+            if not item.get("trashed"):
+                result = await client.patch(url + "/" + key, params={"fields": "trashed"}, json={"trashed": True})
+                result.raise_for_status()
+                if result.json().get("trashed") is not True:
+                    raise HTTPException(502, "Drive yedeğinin Çöp Kutusu’na taşındığı doğrulanamadı.")
+    except (httpx.HTTPError, KeyError, ValueError, TypeError):
+        raise HTTPException(502, "Drive yedeği silinemedi. Aktarım kaydı korunuyor.") from None
+
+
+class DeleteTransfer(BaseModel):
+    confirmed: bool
+    connections: Connections | None = None
+
+
+@app.delete("/api/jobs/{identifier}")
+async def delete_transfer(identifier: str, body: DeleteTransfer):
+    if not body.confirmed:
+        raise HTTPException(400, "Silme işlemi için onay gerekli.")
+    async with PROBE_LOCK:
+        path = job_path(identifier)
+        record = next((row for row in saved_jobs() if row["id"] == identifier), None)
+        if not record:
+            raise HTTPException(404, "Aktarım bulunamadı.")
+        if (record["monitoring"]
+                or record["stage"] not in ("failed", "complete", "blocked", "stopped", "verification_required")):
+            raise HTTPException(409, "Aktif aktarım silinemez.")
+        pending = pending_worker_sides(record)
+        if pending:
+            connection = body.connections or cached_connection(record)
+            if connection is None:
+                raise HTTPException(409, "Bu kaydın durduğunu doğrulamak için silme penceresini yeniden açıp bağlantı şifrelerini girin.")
+            record = load_job(identifier, connection)
+            try:
+                statuses = await asyncio.gather(*(asyncio.to_thread(jobs.status, getattr(connection, side), identifier)
+                                                  for side in pending))
+            except Exception:
+                raise HTTPException(409, "Uzak işlemin durduğu doğrulanamadı. Kayıt ve yedek korunuyor.") from None
+            if any(status.get("worker_running") is not False for status in statuses):
+                raise HTTPException(409, "Uzak işlem hâlâ çalışıyor veya durduğu doğrulanamadı. Kayıt ve yedek korunuyor.")
+            record["last_status"].update(zip(pending, statuses))
+            persist_job(record)
+        await trash_transfer_backup(record)
+        path.with_suffix(".files").unlink(missing_ok=True)
+        path.with_suffix(".connection").unlink(missing_ok=True)
+        path.unlink()
+        RESUME_CONNECTIONS.pop(identifier, None)
+        return {"deleted": True}
+
+
+def can_resume_publication(target):
+    return (target.get("stage") == "publication_blocked"
+            or (target.get("stage") == "blocked" and target.get("error") in
+                ("NEW_TARGET_FILE_REQUIRES_REVIEW", "TARGET_MAIL_DATA_ALREADY_EXISTS", "ARCHIVE_NOT_STAGED_AND_VERIFIED",
+                 "CPANEL_ADD_POP_FAILED", "TARGET_MAILBOX_QUOTA_LIMIT")))
+
+
+def remember_resume_connection(identifier, body):
+    reservation = (body,)
+    RESUME_CONNECTIONS[identifier] = reservation
+
+    def expire():
+        if RESUME_CONNECTIONS.get(identifier) is reservation:
+            RESUME_CONNECTIONS.pop(identifier, None)
+
+    asyncio.get_running_loop().call_later(30 * 60, expire)
+
+
 async def monitor_transfer(identifier, body):
     try:
         while True:
@@ -228,7 +402,20 @@ async def monitor_transfer(identifier, body):
             try:
                 value = await migration_status(identifier, body)
                 target, source = value["target"], value["source"]
+                if (target.get("stage") in ("complete", "publication_blocked")
+                        or source.get("stage") in ("archive_ready", "indexing_backup", "uploading", "publishing_archive", "uploaded")):
+                    try:
+                        await asyncio.to_thread(cache_inventory, identifier, body, target.get("stage") == "complete")
+                    except Exception:
+                        pass  # Inventory display must not block transfer or verification.
                 if target.get("stage") == "complete":
+                    record = load_job(identifier, body)
+                    if "mail" not in record.get("folders", ["mail"]):
+                        record["stage"] = "complete"
+                        record.pop("last_error", None)
+                        persist_job(record)
+                        await clean_completed_target(identifier, body)
+                        return
                     try:
                         await verify_mail(identifier, body)
                     except HTTPException as error:
@@ -239,12 +426,13 @@ async def monitor_transfer(identifier, body):
                     return
                 if any(item.get("stage") in ("blocked", "publication_blocked") for item in (source, target)):
                     await stop_blocked_peer(identifier, body, value)
+                    remember_resume_connection(identifier, body)
                     return
-            except HTTPException:
+            except HTTPException as error:
                 record = load_job(identifier, body)
-                record["connection_error"] = "Bağlantı bekleniyor; sunucudaki aktarım devam edebilir."
+                record["connection_error"] = error.detail
                 persist_job(record)
-            await asyncio.sleep(10)
+            await asyncio.sleep(20)
     finally:
         if MONITORS.get(identifier) is asyncio.current_task():
             ACTIVE.pop(identifier, None)
@@ -274,6 +462,14 @@ def admit_target(body, identifier=None):
             raise HTTPException(409, "Bu hedef hesapta devam eden aktarım var. Listedeki aktarımın durumunu kontrol edin.")
 
 
+def operation_error(error, body):
+    if isinstance(error, HTTPException):
+        return error.detail
+    if isinstance(error, jobs.SSHConnectionError):
+        return jobs.connection_detail(error, body)
+    return str(error) if isinstance(error, RuntimeError) else type(error).__name__
+
+
 @app.post("/api/transfers")
 async def create_transfer(body: Migration):
     async with PROBE_LOCK:
@@ -281,6 +477,7 @@ async def create_transfer(body: Migration):
         record = new_record(body)
         persist_job(record)
         try:
+            save_connection(record["id"], body)
             google = await ensure_drive(body)
             record["drive_folder_id"] = google["folder"]["id"]
             record = await asyncio.to_thread(jobs.prepare, body, google, record)
@@ -291,8 +488,9 @@ async def create_transfer(body: Migration):
         except Exception as error:
             record = json.loads(job_path(record["id"]).read_text())
             if record["stage"] != "start_interrupted": record["stage"] = "failed"
-            record["last_error"] = error.detail if isinstance(error, HTTPException) else (str(error) if isinstance(error, RuntimeError) else type(error).__name__)
+            record["last_error"] = operation_error(error, body)
             persist_job(record)
+            remember_resume_connection(record["id"], body)
             raise HTTPException(409, "Aktarım başlatılamadı: " + record["last_error"])
 
 
@@ -303,6 +501,7 @@ async def prepare_migration(body: Migration):
         record = new_record(body)
         persist_job(record)
         try:
+            save_connection(record["id"], body)
             google = await ensure_drive(body)
             record["drive_folder_id"] = google["folder"]["id"]
             record = await asyncio.to_thread(jobs.prepare, body, google, record)
@@ -310,8 +509,9 @@ async def prepare_migration(body: Migration):
             return record
         except Exception as error:
             record["stage"] = "failed"
-            record["last_error"] = error.detail if isinstance(error, HTTPException) else type(error).__name__
+            record["last_error"] = operation_error(error, body)
             persist_job(record)
+            remember_resume_connection(record["id"], body)
             raise HTTPException(409, "Hazırlık tamamlanamadı: " + record["last_error"])
 
 
@@ -321,11 +521,12 @@ async def start_migration(identifier: str, body: Connections):
         return await start_workers(identifier, body)
 
 
-async def start_workers(identifier, body, recover=False):
+async def start_workers(identifier, body, recover=False, source_uploaded=False):
     job = load_job(identifier, body)
     admit_target(body, identifier)
     if job["stage"] != ("start_interrupted" if recover else "prepared"):
         raise HTTPException(409, "Aktarım zaten başlatılmış; durumunu kontrol edin.")
+    save_connection(identifier, body)
     job["stage"] = "starting"
     persist_job(job)
     try:
@@ -353,43 +554,130 @@ async def start_workers(identifier, body, recover=False):
         else:
             # launch returns only after the receiver holds its worker/account locks.
             await asyncio.to_thread(jobs.launch, body.target, identifier, "receive")
-            await asyncio.to_thread(jobs.launch, body.source, identifier, "send")
+            if not source_uploaded:
+                await asyncio.to_thread(jobs.launch, body.source, identifier, "send")
         job = load_job(identifier, body)
         if job["stage"] == "starting":
             job["stage"] = "running"
         job.pop("last_error", None)
         persist_job(job)
         return job
-    except Exception:
+    except Exception as error:
         job = load_job(identifier, body)
         if job["stage"] == "starting":
             job["stage"] = "start_interrupted"
-        job["last_error"] = "Başlatma tamamlanamadı. Yeniden bağlanarak uzaktaki durumu kontrol edin."
+        job["last_error"] = (jobs.connection_detail(error, body) if isinstance(error, jobs.SSHConnectionError)
+                             else "Başlatma tamamlanamadı. Yeniden bağlanarak uzaktaki durumu kontrol edin.")
         persist_job(job)
+        remember_resume_connection(identifier, body)
         raise HTTPException(409, job["last_error"])
+
+
+@app.post("/api/jobs/{identifier}/retry")
+async def retry_transfer(identifier: str, body: Connections | None = None, website_only: bool = False):
+    async with PROBE_LOCK:
+        supplied = body is not None
+        body = get_job_connection(identifier, body)
+        job = load_job(identifier, body)
+        if identifier in ACTIVE or job["stage"] not in ("failed", "blocked", "stopped", "start_interrupted"):
+            raise HTTPException(409, "Bu aktarım yeniden başlatılamıyor. Güncel durumunu kontrol edin.")
+        admit_target(body, identifier)
+        if website_only:
+            if (job["stage"] != "failed" or job.get("drive_backup_id") or job.get("last_status")
+                    or "public_html" not in job.get("folders", [])):
+                raise HTTPException(409, "Yalnızca hazırlıkta duran ve yedeği olmayan bir aktarım siteyle sınırlandırılabilir.")
+            job["folders"] = ["public_html"]
+            persist_job(job)
+        if supplied:
+            save_connection(identifier, body)
+        remember_resume_connection(identifier, body)
+        try:
+            if job["stage"] == "start_interrupted":
+                await migration_status(identifier, body)
+                job = load_job(identifier, body)
+            if job["stage"] == "start_interrupted":
+                await start_workers(identifier, body, recover=True)
+            elif job["stage"] == "failed":
+                migration = Migration(source=body.source, target=body.target, folders=job["folders"])
+                google = await ensure_drive(body)
+                folder = google["folder"]["id"]
+                if job.get("drive_folder_id", folder) != folder:
+                    raise RuntimeError("BACKUP_FOLDER_MISMATCH")
+                job = await asyncio.to_thread(jobs.prepare, migration, google, dict(job, drive_folder_id=folder), retry=True)
+                persist_job(job)
+                await start_workers(identifier, body)
+            elif job["stage"] in ("blocked", "stopped"):
+                source, target = await asyncio.gather(asyncio.to_thread(jobs.status, body.source, identifier),
+                                                      asyncio.to_thread(jobs.status, body.target, identifier))
+                if not archive_retry_allowed("source", source) or not archive_retry_allowed("target", target):
+                    raise HTTPException(409, "Sunucudaki aşama güvenli yeniden denemeye uygun değil. Aktarım kaydı korunuyor.")
+                source_uploaded = source["stage"] == "uploaded"
+                await asyncio.to_thread(jobs.reset_archive_retry, body.target, identifier, "target")
+                await asyncio.to_thread(jobs.reset_archive_retry, body.source, identifier, "source")
+                job["stage"] = "prepared"
+                job.pop("last_status", None)
+                job.pop("connection_error", None)
+                persist_job(job)
+                await start_workers(identifier, body, source_uploaded=source_uploaded)
+        except HTTPException:
+            raise
+        except Exception as error:
+            detail = operation_error(error, body)
+            job = load_job(identifier, body)
+            if job["stage"] == "failed" or isinstance(error, jobs.SSHConnectionError):
+                job["last_error"] = detail
+                persist_job(job)
+            raise HTTPException(409, "Aktarım yeniden başlatılamadı: " + detail) from None
+        RESUME_CONNECTIONS.pop(identifier, None)
+        begin_monitor(identifier, body)
+        return {"id": identifier, "stage": load_job(identifier, body)["stage"]}
 
 
 @app.post("/api/jobs/{identifier}/status")
 async def migration_status(identifier: str, body: Connections):
     job = load_job(identifier, body)
     try:
-        source, target = await asyncio.gather(asyncio.to_thread(jobs.status, body.source, identifier),
-                                               asyncio.to_thread(jobs.status, body.target, identifier))
+        sides = ("source", "target")
+        results = await asyncio.gather(*(asyncio.to_thread(jobs.status, getattr(body, side), identifier)
+                                         for side in sides), return_exceptions=True)
         job = load_job(identifier, body)
+        now = time.time()
+        if any(isinstance(result, Exception) for result in results):
+            last = job.setdefault("last_status", {})
+            for side, result in zip(sides, results):
+                if isinstance(result, dict):
+                    last[side] = dict(result, checked_at=now)
+            if last.get("target", {}).get("stage") == "complete" and job["stage"] == "running":
+                job["stage"] = "files_complete"
+            persist_job(job)
+            errors = [jobs.connection_detail(result, body) for result in results if isinstance(result, jobs.SSHConnectionError)]
+            raise HTTPException(409, " ".join(errors) or "Bağlantı bekleniyor; sunucudaki aktarım devam edebilir.")
+        source, target = (dict(result, checked_at=now) for result in results)
         job["last_status"] = {"source": source, "target": target}
+        job["last_checked_at"] = now
         if source.get("backup_folder_id"):
             job["drive_backup_id"] = source["backup_folder_id"]
         job.pop("connection_error", None)
-        if target.get("stage") == "complete" and job["stage"] in ("prepared", "starting", "running", "start_interrupted"):
+        if target.get("stage") == "complete" and job["stage"] in ("prepared", "starting", "running", "start_interrupted", "blocked"):
             job["stage"] = "files_complete"
         elif job["stage"] not in ("complete", "verification_required") and any(item.get("stage") in ("blocked", "publication_blocked") for item in (source, target)):
-            job["stage"] = "stopped" if any(item.get("error") == "STOP_REQUESTED" for item in (source, target)) else "blocked"
+            failure = next((item["error"] for item in (target, source)
+                            if item.get("error") and item["error"] != "STOP_REQUESTED"), None)
+            stopped = any(item.get("error") == "STOP_REQUESTED" for item in (source, target))
+            job["stage"] = "stopped" if stopped and not failure and not can_resume_publication(target) else "blocked"
             if job["stage"] == "stopped":
                 job.pop("last_error", None)
             else:
-                job["last_error"] = target.get("error") or source.get("error") or "Mevcut dosyalarla çakışma var; teknik inceleme gerekli."
+                if failure:
+                    failed_side = "Hedef" if target.get("error") == failure else "Kaynak"
+                    details = (target if failed_side == "Hedef" else source).get("capacity")
+                    job["last_error"] = f"{failed_side}: {jobs.capacity_detail(failure, details)}" if details else failure
+                else:
+                    job["last_error"] = "Mevcut dosyalarla çakışma var; teknik inceleme gerekli."
         persist_job(job)
         return {"id": identifier, "source": source, "target": target}
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(409, "Durum alınamadı; sunucudaki aktarım kontrol bağlantısından bağımsız devam eder.")
 
@@ -432,19 +720,108 @@ async def publish_migration(identifier: str, body: Connections):
         raise HTTPException(409, "Yayınlama başlatılmadı: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
 
 
+@app.post("/api/jobs/{identifier}/resume-publication")
+async def resume_publication(identifier: str, body: Connections | None = None):
+    async with PROBE_LOCK:
+        supplied = body is not None
+        body = get_job_connection(identifier, body)
+        job = load_job(identifier, body)
+        if job["stage"] != "blocked" or identifier in ACTIVE:
+            raise HTTPException(409, "Bu aktarım yayınlamayı beklemiyor.")
+        admit_target(body, identifier)
+        target = (job.get("last_status") or {}).get("target", {})
+        if not can_resume_publication(target):
+            raise HTTPException(409, "Bu aktarım hazır yedekten devam etmeye uygun değil.")
+        if supplied:
+            save_connection(identifier, body)
+        try:
+            await asyncio.to_thread(jobs.publish, body.target, identifier, align_mail=True)
+        except Exception as error:
+            try:
+                await migration_status(identifier, body)
+            except HTTPException:
+                pass
+            detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+            raise HTTPException(409, "Yayınlama başlatılamadı: " + detail) from None
+        job = load_job(identifier, body)
+        job["stage"] = "running"
+        job.pop("last_error", None)
+        persist_job(job)
+        RESUME_CONNECTIONS.pop(identifier, None)
+        begin_monitor(identifier, body)
+        return {"id": identifier, "stage": "running"}
+
+
+async def clean_completed_target(identifier, body):
+    job = load_job(identifier, body)
+    if job["stage"] != "complete" or ("mail" in job.get("folders", ["mail"])
+                                      and not (job.get("mail_verification") or {}).get("matching")):
+        raise HTTPException(409, "Temizlik için aktarım doğrulamasının tamamlanması gerekiyor.")
+    if job.get("target_cleanup", {}).get("cleaned"):
+        return job["target_cleanup"]
+    backup_id = job.get("drive_backup_id")
+    if not backup_id:
+        result = {"cleaned": False, "reason": "CLEANUP_DRIVE_BACKUP_NOT_VERIFIED"}
+    else:
+        try:
+            result = await asyncio.to_thread(jobs.clean_target_copies, body.target, identifier, backup_id, job.get("backup_name"))
+        except RuntimeError as error:
+            reason = str(error)
+            result = {"cleaned": False, "reason": reason if re.fullmatch(r"[A-Z_]+", reason) else "TARGET_CLEANUP_FAILED"}
+        except OSError:
+            result = {"cleaned": False, "reason": "TARGET_CLEANUP_FAILED"}
+    job = load_job(identifier, body)
+    job["target_cleanup"] = result
+    persist_job(job)
+    return result
+
+
+@app.post("/api/jobs/{identifier}/cleanup")
+async def cleanup_transfer(identifier: str):
+    async with PROBE_LOCK:
+        return await clean_completed_target(identifier, get_job_connection(identifier, None))
+
+
 @app.post("/api/jobs/{identifier}/verify-mail")
 async def verify_mail(identifier: str, body: Connections):
     job = load_job(identifier, body)
+    if "mail" not in job.get("folders", ["mail"]):
+        raise HTTPException(409, "Bu aktarım posta dosyalarını içermiyor.")
     try:
         target_state = await asyncio.to_thread(jobs.status, body.target, identifier)
         if target_state.get("stage") != "complete":
             raise HTTPException(409, "Önce hedefte yayınlama ve dosya doğrulaması tamamlanmalı.")
-        source, target = await asyncio.gather(asyncio.to_thread(jobs.mail_status, body.source, identifier),
-                                               asyncio.to_thread(jobs.mail_status, body.target, identifier))
+        async def read_mail_statuses():
+            return await asyncio.gather(asyncio.to_thread(jobs.mail_status, body.source, identifier),
+                                        asyncio.to_thread(jobs.mail_status, body.target, identifier))
+
+        source, target = await read_mail_statuses()
         def comparable(value):
             return sorted((box["email"], folder["mailbox"], folder["messages"], folder["vsize"])
                           for box in value["accounts"] for folder in box["folders"])
-        matches = comparable(source) == comparable(target)
+        expected = comparable(source)
+        if source.get("messages", 0) > 0 and target.get("messages") == 0 and target_state.get("mdbox_storage_files_verified"):
+            try:
+                await asyncio.to_thread(jobs.enable_mdbox_mailboxes, body.target, identifier)
+            except (RuntimeError, OSError, paramiko.SSHException):
+                pass
+            else:
+                # Dovecot may still report the previous mailbox format immediately after activation.
+                for delay in (0, 2, 5, 10):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    target = await asyncio.to_thread(jobs.mail_status, body.target, identifier)
+                    if comparable(target) == expected:
+                        break
+        matches = expected == comparable(target)
+        for delay in (5, 15, 30):
+            if matches or not any(count > 0 and size == 0 for status in (source, target)
+                                  for _, _, count, size in comparable(status)):
+                break
+            # A nonempty folder with zero bytes can be a stale Dovecot index.
+            await asyncio.sleep(delay)
+            source, target = await read_mail_statuses()
+            matches = comparable(source) == comparable(target)
         job = load_job(identifier, body)
         result = dict(job.get("mail_verification", {}), matching=matches, source=source, target=target)
         result.setdefault("mailbox_password_login", "NOT_VERIFIED")
@@ -457,6 +834,8 @@ async def verify_mail(identifier: str, body: Connections):
             job["stage"] = "verification_required"
             job["last_error"] = "Kaynak ve hedef posta sayıları farklı."
         persist_job(job)
+        if matches:
+            await clean_completed_target(identifier, body)
         return result
     except HTTPException:
         raise
@@ -480,10 +859,20 @@ async def stop_blocked_peer(identifier, body, status):
 
 
 @app.post("/api/jobs/{identifier}/reconnect")
-async def reconnect(identifier: str, body: Connections):
+async def reconnect(identifier: str, body: Connections | None = None):
     async with PROBE_LOCK:
+        supplied = body is not None
+        body = get_job_connection(identifier, body)
         record = load_job(identifier, body)
-        value = await migration_status(identifier, body)
+        if supplied:
+            save_connection(identifier, body)
+        try:
+            value = await migration_status(identifier, body)
+        except HTTPException:
+            if record["stage"] not in ("running", "files_complete") or identifier in ACTIVE:
+                raise
+            begin_monitor(identifier, body)
+            return {"id": identifier, "stage": load_job(identifier, body)["stage"]}
         if record["stage"] == "start_interrupted" and load_job(identifier, body)["stage"] == "start_interrupted":
             await start_workers(identifier, body, recover=True)
             value = await migration_status(identifier, body)
@@ -498,9 +887,13 @@ async def reconnect(identifier: str, body: Connections):
 
 
 @app.post("/api/jobs/{identifier}/restore-drive")
-async def restore_backup_connection(identifier: str, body: Connections):
+async def restore_backup_connection(identifier: str, body: Connections | None = None):
+    supplied = body is not None
+    body = get_job_connection(identifier, body)
     load_job(identifier, body)
     value = await ensure_drive(body)
+    if supplied:
+        save_connection(identifier, body)
     return {"connected": True, "folder": value["folder"]}
 
 
@@ -515,6 +908,43 @@ async def transferred_files(identifier: str, body: Connections, offset: int = 0)
         raise HTTPException(409, "Dosya listesi alınamadı; hesap bilgilerini ve bağlantıyı kontrol edin.")
 
 
+def cache_inventory(identifier, body, target_first=False):
+    path = job_path(identifier).with_suffix(".files")
+    if path.exists():
+        return
+    endpoints = (body.target, body.source) if target_first else (body.source, body.target)
+    for endpoint in endpoints:
+        try:
+            entries = jobs.file_list(endpoint, identifier, inventory=True)["entries"]
+            break
+        except Exception:
+            continue
+    else:
+        raise RuntimeError("Aktarım envanteri alınamadı.")
+    with tempfile.NamedTemporaryFile(mode="w", dir=DATA, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(entries, stream)
+            stream.flush()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+@app.get("/api/jobs/{identifier}/files")
+async def saved_transfer_files(identifier: str, offset: int = 0):
+    job = job_path(identifier)
+    if not job.is_file():
+        raise HTTPException(404, "Aktarım bulunamadı.")
+    if offset < 0:
+        raise HTTPException(422, "Geçersiz sayfa.")
+    path = job.with_suffix(".files")
+    if not path.is_file():
+        raise HTTPException(409, "Bu aktarım için kayıtlı dosya listesi henüz yok.")
+    entries = await asyncio.to_thread(lambda: json.loads(path.read_text()))
+    return {"entries": entries[offset:offset + 100], "total": len(entries), "offset": offset}
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request, exc):
     # Pydantic's default response includes submitted passwords in invalid input.
@@ -523,17 +953,20 @@ async def validation_error(request, exc):
 
 @app.middleware("http")
 async def local_only(request: Request, call_next):
+    host = request.headers.get("host")
+    if host in {"localhost:8091", "127.0.0.1:8091"} and request.method in {"GET", "HEAD"} and request.url.path == "/":
+        return RedirectResponse("http://127.0.0.1:8090/", status_code=307, headers={"Cache-Control": "no-store"})
     allowed = {"localhost:8090", "127.0.0.1:8090"}
-    if request.headers.get("host") not in allowed:
+    if host not in allowed:
         return JSONResponse({"detail": "Yalnızca yerel panel kullanılabilir."}, status_code=403)
     if request.method not in {"GET", "HEAD"}:
         origin = request.headers.get("origin")
         if origin and origin not in {"http://localhost:8090", "http://127.0.0.1:8090"}:
             return JSONResponse({"detail": "Geçersiz kaynak."}, status_code=403)
         if not secrets.compare_digest(request.headers.get("x-csrf-token", ""), TOKEN):
-            return JSONResponse({"detail": "Paneli yenileyin."}, status_code=403)
+            return JSONResponse({"detail": "Paneli yenileyin.", "code": "csrf_expired"}, status_code=403)
     response = await call_next(request)
-    response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+    response.headers.update({"Cache-Control": "no-store", "X-CSRF-Token": TOKEN, "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
     return response
 
 
@@ -582,13 +1015,9 @@ def save_hosts(hosts: Hosts):
 
 
 def probe_ssh(endpoint, peer):
-    client = paramiko.SSHClient()
+    client = None
     try:
-        client.load_host_keys(str(Path(__file__).with_name("known_hosts")))
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-        client.connect(endpoint.host, port=endpoint.port, username=endpoint.username,
-                       password=endpoint.password.get_secret_value(), timeout=12,
-                       banner_timeout=12, auth_timeout=12, look_for_keys=False, allow_agent=False)
+        client = jobs.connect(endpoint)
         script = Path(__file__).with_name("probe.py").read_text()
         payload = base64.b64encode(json.dumps({"host": peer.host, "port": peer.port}).encode()).decode()
         command = "python3 -c " + shlex.quote(script) + " " + shlex.quote(payload)
@@ -601,18 +1030,17 @@ def probe_ssh(endpoint, peer):
         if not isinstance(result, dict):
             raise ValueError("Invalid result")
         return result
-    except paramiko.AuthenticationException:
-        return {"status": "BLOCKED", "message": "SSH kullanıcı girişi reddedildi."}
-    except paramiko.BadHostKeyException:
-        return {"status": "BLOCKED", "message": "SSH sunucu anahtarı güvenilmiş kayıtla eşleşmiyor. Otomatik kabul edilmedi."}
-    except paramiko.SSHException:
-        return {"status": "BLOCKED", "message": "SSH bağlantısı doğrulanamadı. Sunucunun güvenilmiş known_hosts kaydını ve SSH yetkisini kontrol edin."}
+    except jobs.SSHConnectionError as error:
+        return {"status": "BLOCKED", "message": str(error)}
+    except paramiko.SSHException as error:
+        return {"status": "BLOCKED", "message": jobs.ssh_failure_message(error)}
     except (socket.timeout, TimeoutError):
         return {"status": "BLOCKED", "message": "SSH bağlantısı veya yetenek kontrolü zaman aşımına uğradı."}
     except Exception:
         return {"status": "BLOCKED", "message": "SSH yetenek kontrolü tamamlanamadı. Sunucu, port ve hesap erişimini kontrol edin."}
     finally:
-        client.close()
+        if client is not None:
+            client.close()
 
 
 @app.post("/api/connections")
