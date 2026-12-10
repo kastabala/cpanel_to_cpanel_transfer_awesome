@@ -30,9 +30,52 @@ cd cpanel_to_cpanel_transfer_awesome
 docker compose up -d --build app
 ```
 
-Panel: <http://127.0.0.1:8090> · Teknik ayarlar: <http://127.0.0.1:8090/settings>
+Panel: <http://127.0.0.1:8090> · Teknik ayarlar: <http://127.0.0.1:8090/settings>. Eski önizleme adresi <http://127.0.0.1:8091> aynı panele yönlendirir.
 
-Compose projesi `cpanel-migration-mvp` adıyla çalışır ve yalnızca `127.0.0.1:8090` adresine bağlanır. Port kullanımda ise önce çakışmayı çözün; mevcut başka servisleri durdurmayın. Google dönüş adresi de bu portu kullandığından portu tek başına değiştirmeyin.
+### Arayüz geliştirme
+
+Tüm yeni ve güncellenen arayüzler için varsayılan bileşen tabanı **shadcn/ui UI SDK**'dir. `frontend/components.json` dosyası `ui-sdk-nova` stilini seçer. UI SDK sürümü `0.1.0-beta.24` olarak sabitlenmiştir. Aktarım ilerleme çubuğu mevcut kullanım örneğidir.
+
+Bir bileşen eklemek için `npm --prefix frontend run ui -- add <bileşen>` çalıştırın. Ortak renkler `frontend/src/index.css`, bileşenler `frontend/src/components/ui` altında bulunur.
+
+Docker arayüz paketini otomatik derler. Yerelde Node.js 22 ile `npm --prefix frontend ci` ve `npm --prefix frontend run build` çalıştırarak paketi oluşturabilirsiniz.
+
+Arşivleme sırasında kaynak değişirse panel en fazla üç deneme yapar. Dosyalar değişmeye devam ederse yoğun yazım durduktan sonra aktarım listesindeki **Tekrar dene** düğmesini kullanın.
+
+### Arka planda çalıştırma
+
+Komutları `docker-compose.yml` dosyasının bulunduğu proje klasöründe çalıştırın.
+
+| İşlem | Komut |
+|---|---|
+| Kur veya kod güncellemesinden sonra yeniden oluştur | `docker compose up -d --build --no-deps app` |
+| Mevcut sürümü arka planda başlat | `docker compose up -d --no-deps app` |
+| Servis ve sağlık durumunu gör | `docker compose ps app` |
+| Uygulama günlüğünü gör | `docker compose logs --tail 100 app` |
+| Bakım için durdur | `docker compose stop app` |
+
+`-d` ile terminal veya tarayıcı kapansa da panel çalışır. `restart: unless-stopped` sayesinde Docker motoru yeniden açıldığında servis geri gelir. Mac açıldığında da çalışması için Docker Desktop'ı oturum açılışında başlatacak şekilde ayarlayın. Panel, cihaz ve Docker motoru çalışırken erişilebilir. Servisi elle durdurduysanız tekrar başlatma komutunu kullanın.
+
+### İsteğe bağlı SSH proxy
+
+Kaynak SSH'ye doğrudan erişilemiyorsa, erişim izni olan bir ağdaki güvenilir SOCKS5 proxy'yi projenin yerel `.env` dosyasında tanımlayın:
+
+```dotenv
+MIGRATION_SSH_PROXY_URL=socks5://proxy.example.com:1080
+MIGRATION_SSH_PROXY_HOSTS=192.0.2.10
+```
+
+`MIGRATION_SSH_PROXY_HOSTS` virgülle ayrılmış IP veya sunucu adlarını kabul eder. Panelde girdiğiniz adresle aynı değeri kullanın. Docker Desktop'ta Mac üzerinde erişilebilir bir proxy için `proxy.example.com` yerine `host.docker.internal` kullanabilirsiniz.
+
+`docker compose up -d --build --no-deps app` ile ayarı uygulayın. Proxy yalnızca seçili sunucuların SSH kontrol trafiğini taşır. Sunucu anahtarı kontrolü ve Drive üzerinden aktarım sürer. Proxy bağlantısı kesilirse uzak işlem devam eder ve panel yeniden bağlanmayı dener. Proxy erişimini değiştirirken mevcut işi yeniden başlatmanız gerekmez. Proxy ayarlarını ve erişim bilgilerini depoya eklemeyin.
+
+Mac'te `scripts/macos_ssh_proxy.py` tek bir IPv4 adresinin SSH portuna izin veren yerel bir proxy çalıştırır. Örnek: `python3 scripts/macos_ssh_proxy.py --source-ip 192.0.2.10 --interface en0 --port 11080`. Örnek adresi ve ağ arabirimini kendi değerlerinizle değiştirin. Compose adresi `socks5://host.docker.internal:11080` olur. Sürekli kullanım için komut kullanıcı oturumundaki bir LaunchAgent olarak çalıştırılabilir. Panel konteyneri yeniden oluşturulduysa çalışan uzak işi **İzlemeyi bağla** ile yeniden izleyebilirsiniz.
+
+Mac'te seçili bir Tailscale çıkış düğümü üzerinden kaynak SSH'ye ulaşmak için proxy'yi `--interface default` ile çalıştırın. Proxy bu ayarda Mac'in etkin ağ rotasını kullanır.
+
+Cloudflare WARP yalnızca **Local Proxy** modundaysa Docker Desktop için `socks5://host.docker.internal:40000` kullanılabilir. Büyük SSH anahtar değişimi paketleri bu yolda kesiliyorsa ve kaynak ED25519 sunucu anahtarı kullanıyorsa `MIGRATION_SSH_PROXY_COMPACT_KEX=1` ayarı, yalnızca proxy bağlantılarında daha kısa bir algoritma listesi gönderir.
+
+Compose projesi `cpanel-migration-mvp`, yerel `127.0.0.1` adresinde 8090 ve 8091 portlarını kullanır. Google OAuth dönüşü 8090 üzerinden çalışır. Servis yeniden başladığında geçmiş korunur. Google bağlantısı veya uzak iş izleme oturumu gerekiyorsa **Teknik ayarlar** üzerinden yeniden bağlanın.
 
 ### Operatörün ilk hazırlığı
 
@@ -50,10 +93,10 @@ SSH anahtarı veya Drive hazırlığı tamamlanmazsa aktarım yazma aşamasına 
 1. Kaynak ve hedef sunucu adreslerini, cPanel kullanıcı adlarını ve şifrelerini girin.
 2. **Aktarımı başlat** seçeneğine basın. Uygulama erişimi ve kapasiteyi kontrol eder, yedeği gönderir, hedefte ayrı alana alır ve doğrular. Çakışma yoksa dosyaları hedefe yerleştirir ve postaları karşılaştırır.
 3. Geçmişteki satırdan ilerlemeyi ve sonucu izleyin. Liste beş saniyede bir güncellenir; son güncelleme saati gösterilir. Bağlantı kesilirse eski kayıtların gösterildiği belirtilir. Sonraki hesap için bilgileri değiştirip yeni bir aktarım başlatın.
-4. **Dosyalar** ile kaynağın kayıtlı dosya listesini sayfa sayfa açın. Hedefte yerleştirme tamamlandığında liste doğrulanan dosyalar olarak etiketlenir. Listeyi yeniden açmak veya bağlantıyı geri almak için şifreler tekrar istenir.
+4. **Dosyalar** ile kaynağın kayıtlı dosya listesini sayfa sayfa açın. Hedefte yerleştirme tamamlandığında liste doğrulanan dosyalar olarak etiketlenir. Panel yalnızca dosya envanterini saklar. Dosya listesini ve kayıtlı durumu açmak için şifre gerekmez.
 5. **Drive'da aç** bağlantısı ilgili yedek klasörüne gider. Yedek adı tarih, kaynak/hedef kullanıcıları, sunucular ve benzersiz aktarım kimliğini içerir; `backup.json` aynı eşlemeyi yedekte tutar.
 
-Sunucu adresleri hatırlanır. Kullanıcı adları ve sunucular aktarım geçmişinde tutulur; cPanel şifreleri kalıcı saklanmaz. Google bağlantısı uygulama yeniden başlatılınca tekrar kurulabilir veya teknik sayfada kayıtlı aktarımın hesap bilgileriyle geri alınabilir. Kaynak erişilemiyorsa aynı aktarımın eşleşen hedef hesabındaki bağlantı kaydı denenir.
+Sunucu adresleri hatırlanır. cPanel şifreleri tekrar deneme ve izleme için bu cihazda şifreli saklanır. Kayıt ve şifreleme anahtarı ayrı Docker birimlerindedir. Aktarım silinince bağlantı kaydı da silinir. Google bağlantısı uygulama yeniden başlatılınca tekrar kurulabilir veya teknik sayfada kayıtlı aktarımın hesap bilgileriyle geri alınabilir. Kaynak erişilemiyorsa aynı aktarımın eşleşen hedef hesabındaki bağlantı kaydı denenir.
 
 ## Veri koruması ve sonuçlar
 
@@ -62,7 +105,9 @@ Sunucu adresleri hatırlanır. Kullanıcı adları ve sunucular aktarım geçmi�
 - Hedefte silme yapılmaz. Farklı mevcut içerik çakışma olarak durdurulur; otomatik üzerine yazılmaz. Posta kimlik dosyaları hedef cPanel hesabına uygun biçimde oluşturulur.
 - Kaynak canlıysa aktarım sırasında değişen dosyalar işi engelleyebilir. Kesin geçiş öncesinde kaynakta yazmaları durdurmak ve son kontrolü yapmak operatörün sorumluluğundadır.
 - **Tamamlandı**, dosya doğrulaması ile kaynak/hedef posta klasörlerinin mesaj sayısı ve boyut karşılaştırmasının geçtiğini belirtir. Şifreyle posta girişi ve yeni mesaj teslimi ayrı kontrollerdir; DNS değişikliği yapılmaz.
-- Posta biçimi uyuşmazlığı (`maildir` / `mdbox`) otomatik dönüştürülmez. Mevcut veriyi etkileyebilecek düzeltmeler teknik inceleme gerektirir.
+- Doğrulama tamamlanınca panel Drive yedeğini kontrol eder ve hedefteki indirilen şifreli arşivi ve doğrulama kopyasını otomatik temizler. Doğrulamayı geçemeyen aktarımın kopyaları devam işlemi için korunur.
+- Hedef posta alanı boşsa ve tek çakışma posta biçimiyse uygulama mevcut ayarı ve boş posta indekslerini yedekler, ardından kaynak biçimini otomatik uygular. Hedefte posta hesabı veya veri varsa biçim değişikliği durdurulur.
+- Yeni posta kutusunda kaynak kota hedef sınırını aşıyorsa uygulama yedek yüklenmeden önce kullanımı doğrular. Veri sığıyorsa hedef sınırını otomatik uygular ve sonuçta gösterir. Veri sığmıyorsa veya kullanım doğrulanamıyorsa aktarım durur.
 
 Kota, izin veya veri güvenliği doğrulanamıyorsa hedefe yazılmaz. Dosyanın Drive'a yüklenmesi tek başına başarılı aktarım sayılmaz.
 
@@ -70,9 +115,12 @@ Kota, izin veya veri güvenliği doğrulanamıyorsa hedefe yazılmaz. Dosyanın 
 
 | Durum | Yapılacak işlem |
 |---|---|
-| Panel veya internet kapandı | Geçmişten **Durumu al** seçin ve aynı hesap bilgileriyle bağlanın. Çalışan iş yeniden başlatılmaz. |
-| Başlatma yarım kaldı | **Durumu al** güvenli olduğu doğrulanan eksik tarafı başlatabilir. İlerlemiş fakat durmuş işler teknik inceleme ister. |
-| Dosya çakışması veya posta farkı | Teknik sayfada ilgili aktarım kimliğiyle sonucu inceleyin. Mevcut hedef verileri otomatik silmeyin. |
+| Panel veya internet kapandı | **Durumu al** kayıtlı durumu yükler. Uygulama yeniden başladıysa uzak sunucuları yeniden sorgulamak için teknik ayarlarda hesap bilgilerini kullanın. |
+| Başlatma yarım kaldı | **Başlatmayı tamamla** ile hesap bilgilerini girin. Uygulama yalnızca güvenli olduğu doğrulanan eksik tarafı başlatabilir. |
+| Aktarım başarısız veya durduruldu | Hatayı giderip **Tekrar dene** seçin. Güvenli aşamalarda aynı aktarım kaydı kullanılır. Kayıtlı şifreler yeniden kullanılır. Şifre değiştiyse **Şifreleri güncelle** seçeneğini kullanın. |
+| Önceki aktarım posta biçimi farkında durmuş | **Yedekten devam et** seçin. Hedef posta alanı boşsa uygulama mevcut ayarı yedekler ve hazır arşivden devam eder. |
+| Yerleştirme yarım kaldı | **Yedekten devam et** mevcut arşivi yeniden doğrular. Hedefteki aynı dosyaları korur ve eksik dosyaları yerleştirir. Güvenle çözülemeyen farkların yolu listede gösterilir. |
+| Posta doğrulaması başarısız | Teknik sayfada ilgili aktarım kimliğiyle posta karşılaştırmasını inceleyin. |
 | Durduruldu | Uzak durumunu tekrar kontrol edin; durdurma isteği anlık iptal veya otomatik geri alma değildir. |
 | SSH kimliği değişti | Sağlayıcıdan doğrulayın, güven kaydını güncelleyin ve uygulamayı yeniden oluşturun. |
 | Aktarım geçmişi okunamıyor | Yeni iş başlatmadan önce kayıt dosyasını yedekten kurtarın; güvenlik kontrolünü atlamayın. |
@@ -90,9 +138,9 @@ docker run --rm --network none -e DATA_DIR=/tmp/transfer-tests \
   cpanel-migration-mvp-app:latest python -m unittest discover -s /tests
 ```
 
-36 Python testi; geçmiş, hesap eşleşmesi, eşzamanlı durum güncellemeleri, kesinti sonrası toparlanma, hedef çakışması, posta korumaları ve eski sayfanın güvenlik anahtarını yenilemesini sınar. Uzak bağlantılar testlerde taklit edilir; bunlar gerçek sunucu aktarımının yerine geçmez.
+Python testleri aktarım geçmişini, aynı kayıt üzerinden devam etmeyi, kapasite ve posta kontrollerini ve geçici kopyaların temizliğini sınar. Uzak bağlantılar testlerde taklit edilir.
 
-İstemcideki otomatik güncelleme, başlatma göstergesi, kapasite hatası ve güvenli tekrar denemeyi sınayan yedi test Node.js'in yerleşik test çalıştırıcısıyla çalışır (geliştirme için Node.js 18 veya üzeri; ek paket gerekmez):
+Node.js 18 ve üzerindeki yerleşik test çalıştırıcısı otomatik güncellemeyi, başlatma göstergesini, kapasite hatalarını ve aynı kayıt üzerinden yeniden denemeyi sınar.
 
 ```sh
 node --test tests/frontend.test.cjs
