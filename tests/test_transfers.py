@@ -110,14 +110,23 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertNotIn("source-secret", stored)
         self.assertNotIn("target-secret", stored)
 
-    def test_technical_controls_are_on_a_separate_page(self):
-        page = self.client.get('/').text
-        settings = self.client.get('/settings').text
-        self.assertIn('id="transfer-form"', page)
-        self.assertNotIn('id="drive-client"', page)
-        self.assertNotIn('id="publish-job"', page)
-        self.assertIn('id="drive-client"', settings)
-        self.assertIn('id="publish-job"', settings)
+    def test_panel_routes_select_separate_views_and_issue_style_nonces(self):
+        panel = self.client.get('/')
+        settings = self.client.get('/settings')
+        self.assertIn('data-page="index"', panel.text)
+        self.assertIn('data-page="settings"', settings.text)
+        nonces = []
+        for response in (panel, settings):
+            nonce_tag = '<meta property="csp-nonce" nonce="'
+            nonce = response.text.split(nonce_tag, 1)[1].split('"', 1)[0]
+            policy = response.headers["Content-Security-Policy"]
+            self.assertIn('/static/sdk/panel.js', response.text)
+            self.assertIn(f"style-src 'self' 'nonce-{nonce}'", policy)
+            self.assertIn("script-src 'self';", policy)
+            self.assertNotIn("'unsafe-inline'", policy)
+            self.assertNotEqual(nonce, main.TOKEN)
+            nonces.append(nonce)
+        self.assertNotEqual(*nonces)
 
     def test_preview_address_redirects_to_panel_but_cannot_write(self):
         local = TestClient(main.app, base_url="http://127.0.0.1:8091")

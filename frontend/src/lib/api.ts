@@ -1,7 +1,7 @@
-const panelApi = (() => {
-  const meta = document.querySelector('meta[name=csrf-token]');
-  let refreshing;
-  async function send(path, method, body) {
+export const api = (() => {
+  const meta = document.querySelector<HTMLMetaElement>('meta[name=csrf-token]')!;
+  let refreshing: Promise<void> | null = null;
+  async function send(path: string, method: string, body?: unknown) {
     const controller = method === 'GET' ? new AbortController() : null;
     const timeout = controller ? setTimeout(() => controller.abort(), 15000) : null;
     try {
@@ -14,7 +14,7 @@ const panelApi = (() => {
       return {response, data: await response.json()};
     } finally { if (timeout) clearTimeout(timeout); }
   }
-  return async function(path, method = 'GET', body) {
+  return async function<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
     let result = await send(path, method, body);
     if (result.response.status === 403 && result.data.code === 'csrf_expired') {
       if (!refreshing) refreshing = send('/health', 'GET').then(value => {
@@ -27,3 +27,7 @@ const panelApi = (() => {
     return result.data;
   };
 })();
+
+export function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error)
+}

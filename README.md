@@ -34,9 +34,7 @@ Panel: <http://127.0.0.1:8090> · Teknik ayarlar: <http://127.0.0.1:8090/setting
 
 ### Arayüz geliştirme
 
-Tüm yeni ve güncellenen arayüzler için varsayılan bileşen tabanı **shadcn/ui UI SDK**'dir. `frontend/components.json` dosyası `ui-sdk-nova` stilini seçer. UI SDK sürümü `0.1.0-beta.24` olarak sabitlenmiştir. Aktarım ilerleme çubuğu mevcut kullanım örneğidir.
-
-Bir bileşen eklemek için `npm --prefix frontend run ui -- add <bileşen>` çalıştırın. Ortak renkler `frontend/src/index.css`, bileşenler `frontend/src/components/ui` altında bulunur.
+Bu projedeki tüm arayüz çalışmaları **shadcn/ui UI SDK Nova** kullanır. Aktarımlar ve Teknik ayarlar aynı React/Vite paketini paylaşır. Bileşen ekleme, tema, proje içi beceriler ve doğrulama adımları için [UI SDK geliştirme kılavuzuna](docs/ui-sdk.md) bakın.
 
 Docker arayüz paketini otomatik derler. Yerelde Node.js 22 ile `npm --prefix frontend ci` ve `npm --prefix frontend run build` çalıştırarak paketi oluşturabilirsiniz.
 
@@ -140,10 +138,13 @@ docker run --rm --network none -e DATA_DIR=/tmp/transfer-tests \
 
 Python testleri aktarım geçmişini, aynı kayıt üzerinden devam etmeyi, kapasite ve posta kontrollerini ve geçici kopyaların temizliğini sınar. Uzak bağlantılar testlerde taklit edilir.
 
-Node.js 18 ve üzerindeki yerleşik test çalıştırıcısı otomatik güncellemeyi, başlatma göstergesini, kapasite hatalarını ve aynı kayıt üzerinden yeniden denemeyi sınar.
+Ön yüz testleri Node.js 22 ve Playwright Chromium ile gerçek arayüzü açar. API istekleri taklit edilir.
 
 ```sh
-node --test tests/frontend.test.cjs
+npm --prefix frontend ci
+(cd frontend && npx playwright install chromium)
+npm --prefix frontend run check
+npm --prefix frontend test
 ```
 
 Bir gerçek hesap pilotunda dosya doğrulaması, 572 mesajın kaynak/hedef eşleşmesi ve cPanel SSO üzerinden webmail erişimi doğrulandı. Yeni kurulumlarda aynı sonuç garanti edilmez. Posta kutusunun kendi şifresiyle giriş ve yeni mesaj teslimi pilotta doğrulanmış sayılmaz.

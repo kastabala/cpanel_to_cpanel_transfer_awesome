@@ -1,36 +1,16 @@
 <!doctype html>
-<html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="csrf-token" content="__TOKEN__"><title>cPanel Aktarım</title><link rel="stylesheet" href="/static/style.css"><link rel="stylesheet" href="/static/sdk/ui-sdk.css"><script src="/static/api.js" defer></script><script src="/static/sdk/transfer-progress.js" defer></script><script src="/static/app.js" defer></script></head>
-<body><main>
-<header class="page-header"><div><span class="tag">CPANEL AKTARIM</span><h1>Hesaplarınızı kolayca taşıyın.</h1><p>Kaynak ve hedef bilgilerini girin. Aktarımı biz takip edelim.</p></div><a href="/settings">Teknik ayarlar</a></header>
-<form id="transfer-form" autocomplete="off"><div class="servers">
-<fieldset><legend>Kaynak sunucu</legend><label>Sunucu adresi<input name="source.host" placeholder="kaynak.sunucu.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label><label>Kullanıcı adı<input name="source.username" required maxlength="64" autocapitalize="none" spellcheck="false" autocomplete="off"></label><label>Şifre<input name="source.password" type="password" required autocomplete="off" maxlength="4096"></label><input name="source.port" type="hidden" value="22"></fieldset>
-<fieldset><legend>Hedef sunucu</legend><label>Sunucu adresi<input name="target.host" placeholder="hedef.sunucu.com" required maxlength="253" autocapitalize="none" spellcheck="false"></label><label>Kullanıcı adı<input name="target.username" required maxlength="64" autocapitalize="none" spellcheck="false" autocomplete="off"></label><label>Şifre<input name="target.password" type="password" required autocomplete="off" maxlength="4096"></label><input name="target.port" type="hidden" value="22"></fieldset>
-</div><div class="start-bar"><p>public_html, etc ve mail aktarılır. Şifreler bu cihazda şifreli saklanır.</p><div><button id="new-transfer" type="button" class="secondary" hidden>Yeni aktarım</button><button id="start" type="submit">Aktarımı başlat →</button></div></div><p id="form-status" role="status"></p></form>
-<section class="history-section" aria-labelledby="history-heading">
-  <div class="section-header history-header">
-    <div><h2 id="history-heading">Aktarımlar</h2><p class="muted">cPanel hesap aktarım geçmişi ve durumları.</p></div>
-    <button id="refresh-history" type="button" class="secondary">Şimdi güncelle</button>
-  </div>
-  <p id="history-status"></p>
-  <p id="history-feedback" role="status" hidden></p>
-  <table class="history-table" role="table" aria-labelledby="history-heading">
-    <thead role="rowgroup"><tr role="row"><th scope="col">Kaynak</th><th scope="col">Hedef</th><th scope="col">Durum</th><th scope="col">Yedek</th><th scope="col">İşlemler</th></tr></thead>
-    <tbody id="history" role="rowgroup"></tbody>
-  </table>
-</section>
-<dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-description">
-  <h2 id="delete-heading">Aktarımı sil</h2>
-  <p id="delete-description"></p>
-  <div id="delete-connection" hidden>
-    <p>Bu kaydın sunucularda durduğunu doğrulamak için şifreleri girin.</p>
-    <label>Kaynak şifresi<input id="delete-source-password" type="password" autocomplete="off" maxlength="4096"></label>
-    <label>Hedef şifresi<input id="delete-target-password" type="password" autocomplete="off" maxlength="4096"></label>
-  </div>
-  <p id="delete-error" class="error" role="alert" hidden></p>
-  <div class="delete-actions">
-    <button id="cancel-delete" type="button" class="secondary" autofocus>İptal</button>
-    <button id="confirm-delete" type="button" class="danger">Sil</button>
-  </div>
-</dialog>
-<section id="file-section" hidden><div class="section-header"><h2 id="file-heading">Dosya listesi</h2><button id="close-files" class="secondary" type="button">Kapat</button></div><p id="file-status" role="status"></p><ol id="file-list"></ol><div class="file-pagination"><button id="previous-files" type="button" class="secondary">Önceki</button><button id="next-files" type="button" class="secondary">Sonraki</button></div></section>
-</main></body></html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="__TOKEN__">
+  <meta property="csp-nonce" nonce="__STYLE_NONCE__">
+  <title>cPanel Aktarım</title>
+  <link rel="stylesheet" href="/static/sdk/ui-sdk.css">
+  <script src="/static/sdk/panel.js" defer></script>
+</head>
+<body data-page="index">
+  <div id="panel"></div>
+  <noscript>Paneli kullanmak için JavaScript’i etkinleştirin.</noscript>
+</body>
+</html>

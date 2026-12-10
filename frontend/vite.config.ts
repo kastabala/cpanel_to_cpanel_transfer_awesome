@@ -10,10 +10,10 @@ export default defineConfig({
     outDir: "../app/static/sdk",
     emptyOutDir: true,
     lib: {
-      entry: "src/transfer-progress.tsx",
-      name: "TransferProgress",
+      entry: "src/panel.tsx",
+      name: "CPanelPanel",
       formats: ["iife"],
-      fileName: () => "transfer-progress.js",
+      fileName: () => "panel.js",
       cssFileName: "ui-sdk",
     },
   },

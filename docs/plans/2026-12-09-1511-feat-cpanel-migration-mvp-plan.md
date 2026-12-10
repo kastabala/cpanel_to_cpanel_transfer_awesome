@@ -203,7 +203,7 @@ U1/U4'ün gerçek sunucudaki izin, kota bilgisi ve hash kabulü testleri hâlâ 
 **Dependencies:** U1.
 **Files:** `app/main.py`, `app/settings.py`, `app/templates/index.html`, `app/static/app.js`, `app/static/bootstrap.min.css`, `tests/test_settings.py`, `tests/test_panel.py`.
 **Approach:** KTD1, KTD5 ve KTD10 uygulanır. Bootstrap yerel statik dosyadır; form kaydı geciktirilerek yapılır ve eski yanıtın yeni adresi geri alması engellenir. Adres temizlemek açık silme işlemidir; geçersiz ara yazım önceki geçerli kaydı bozmaz.
-**Patterns:** FastAPI route/template ayrımı ve atomik JSON dosyası; ayrı frontend build sistemi yoktur.
+**Patterns:** FastAPI route/template ayrımı ve atomik JSON dosyası; plan hazırlandığında ayrı bir ön yüz derlemesi yoktu. Güncel yapı için [UI SDK geliştirme kılavuzuna](../ui-sdk.md) bakın.
 **Test scenarios:**
 1. Covers AE1. Kaynak/hedef kayıt, güncelleme ve silme birbirinden bağımsızdır; yenileme ve yeni tarayıcı oturumunda değerler gelir.
 2. Geçersiz adres veya kullanıcı bilgisi içeren URL kayıt edilmez; şifre/kullanıcı adı/token alanı JSON'a sızmaz.
