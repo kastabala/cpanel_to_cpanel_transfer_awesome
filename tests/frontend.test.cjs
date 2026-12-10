@@ -131,3 +131,101 @@ test('a capacity failure says why the transfer did not start', async () => {
   assert.match(p.nodes.get('#history').text, /disk.*inode.*kotası/);
   assert.doesNotMatch(p.nodes.get('#history').text, /INSUFFICIENT_ACCOUNT_CAPACITY/);
 });
+
+test('history retry posts to the same job without passwords or a new transfer', async () => {
+  const calls = [];
+  const record = {id: 'job', stage: 'blocked', source_host: 'old.example.com', target_host: 'new.example.com',
+    source_username: 'demo', target_username: 'demo', resume_ready: true};
+  const p = await panel((path, options, reply) => {
+    calls.push([path, options.method, options.body]);
+    if (path === '/api/jobs') return reply([record]);
+    if (path.endsWith('/retry')) return reply({id: 'job', stage: 'running'});
+    if (path.startsWith('/api/jobs/job/files')) return reply({offset: 0, total: 1,
+      entries: [{path: 'public_html/index.html', type: 'file', size: 12}]});
+  });
+  const actions = p.nodes.get('#history').children[0].children.at(-1).children[0].children;
+  await actions.find(button => button.textContent === 'Dosyalar').events.click();
+  assert.match(p.nodes.get('#file-list').text, /public_html\/index.html/);
+  await actions.find(button => button.textContent === 'Durumu al').events.click();
+  const formPassword = p.form.elements['target.password'].value;
+  await actions.find(button => button.textContent === 'Tekrar dene').events.click();
+  assert.equal(p.form.elements['target.password'].value, formPassword);
+  assert.deepEqual(calls.filter(([, method]) => method === 'POST'), [['/api/jobs/job/retry', 'POST', undefined]]);
+  assert.equal(p.nodes.get('#history').children.length, 1);
+});
+
+test('saved connection reattaches monitoring without reading form passwords', async () => {
+  const requests = [];
+  const record = {id: 'existing-job', stage: 'running', resume_ready: true, monitoring: false};
+  const p = await panel((path, options, reply) => {
+    if (path === '/api/jobs') return reply([record]);
+    if (path.endsWith('/reconnect')) {
+      requests.push([path, options.method, options.body]);
+      return reply({id: record.id, stage: 'running'});
+    }
+  });
+  const actions = p.nodes.get('#history').children[0].children.at(-1).children[0].children;
+  await actions.find(button => button.textContent === 'İzlemeyi bağla').events.click();
+  assert.deepEqual(requests, [['/api/jobs/existing-job/reconnect', 'POST', undefined]]);
+});
+
+test('deletion sends a request only after confirmation', async () => {
+  const requests = [];
+  const record = {id: 'job', stage: 'complete', source_username: 'demo', target_username: 'demo', drive_backup_id: 'backup'};
+  const p = await panel((path, options, reply) => {
+    if (path === '/api/jobs') return reply([record]);
+    if (options.method === 'DELETE') { requests.push(JSON.parse(options.body)); return reply({deleted: true}); }
+  });
+  const dialog = p.nodes.get('#delete-dialog');
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  p.nodes.get('#refresh-history').focus = () => {};
+  const actions = p.nodes.get('#history').children[0].children.at(-1).children[0].children;
+  actions.find(button => button.textContent === 'Sil').events.click();
+  assert.equal(dialog.open, true);
+  assert.match(p.nodes.get('#delete-description').textContent, /Drive.*Çöp Kutusu/);
+  assert.equal(requests.length, 0);
+  p.nodes.get('#cancel-delete').events.click();
+  assert.equal(requests.length, 0);
+  actions.find(button => button.textContent === 'Sil').events.click();
+  await p.nodes.get('#confirm-delete').events.click();
+  assert.deepEqual(requests, [{confirmed: true}]);
+});
+
+test('resuming a staged backup uses the existing connection without sending passwords', async () => {
+  const sent = [];
+  const record = {id: 'blocked-job', stage: 'blocked', resume_ready: true,
+    last_status: {target: {stage: 'publication_blocked', conflict_count: 1, conflicts: ['mail/mailbox_format.cpanel']}}};
+  const p = await panel((path, options, reply) => {
+    if (path === '/api/jobs') return reply([record]);
+    if (path.endsWith('/resume-publication')) {
+      sent.push({method: options.method, body: options.body});
+      return reply({stage: 'running'});
+    }
+  });
+  const actions = p.nodes.get('#history').children[0].children.at(-1).children[0].children;
+  const resume = actions.find(button => button.textContent === 'Yedekten devam et');
+  p.context.window.confirm = () => false;
+  await resume.events.click();
+  assert.equal(sent.length, 0);
+  p.context.window.confirm = () => true;
+  await resume.events.click();
+  assert.deepEqual(sent, [{method: 'POST', body: undefined}]);
+});
+
+test('publication progress distinguishes server activity from stale or stopped snapshots', async () => {
+  const record = {id: 'job', stage: 'running', monitoring: true, last_checked_at: Math.floor(Date.now() / 1000),
+    last_status: {target: {stage: 'publishing', entries_done: 25, total_entries: 100, worker_running: true}}};
+  const p = await panel((path, options, reply) => path === '/api/jobs' ? reply([record]) : undefined);
+  const history = p.nodes.get('#history');
+  assert.match(history.text, /Dosyalar hedefe yerleştiriliyor/);
+  assert.match(history.text, /25 \/ 100 öğe · %25/);
+  assert.match(history.text, /Son sunucu yanıtı/);
+  record.last_checked_at -= 60;
+  await p.timers[0].fn();
+  assert.match(history.text, /Durum belirsiz/);
+  record.last_status.target.worker_running = false;
+  await p.timers[0].fn();
+  assert.match(history.text, /İşlem durdu/);
+  assert.doesNotMatch(history.text, /Aktarılıyor/);
+});

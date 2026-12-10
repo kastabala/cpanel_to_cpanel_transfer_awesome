@@ -1,6 +1,7 @@
 import json
 import asyncio
 import hashlib
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +17,7 @@ class TransferHistoryTests(unittest.TestCase):
         main.PROBE_LOCK = asyncio.Lock()
         main.ACTIVE.clear()
         main.MONITORS.clear()
+        main.RESUME_CONNECTIONS.clear()
         self.directory = tempfile.TemporaryDirectory()
         self.previous_data = main.DATA
         main.DATA = Path(self.directory.name)
@@ -117,6 +119,253 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertIn('id="drive-client"', settings)
         self.assertIn('id="publish-job"', settings)
 
+    def test_preview_address_redirects_to_panel_but_cannot_write(self):
+        local = TestClient(main.app, base_url="http://127.0.0.1:8091")
+        response = local.get("/", follow_redirects=False)
+        self.assertEqual(response.status_code, 307)
+        self.assertEqual(response.headers["location"], "http://127.0.0.1:8090/")
+        self.assertEqual(local.post("/api/transfers", json=self.body(), headers=self.headers).status_code, 403)
+
+    def test_delete_only_removes_history_after_drive_succeeds(self):
+        identifier, _ = self.record("complete")
+        path = main.job_path(identifier)
+        manifest = path.with_suffix(".files")
+        manifest.write_text("[]")
+        url = "/api/jobs/" + identifier
+        with patch.object(main, "trash_transfer_backup", new=AsyncMock(side_effect=main.HTTPException(502, "Drive unavailable"))) as trash:
+            self.assertEqual(self.client.request("DELETE", url, json={"confirmed": False}, headers=self.headers).status_code, 400)
+            trash.assert_not_called()
+            self.assertEqual(self.client.request("DELETE", url, json={"confirmed": True}, headers=self.headers).status_code, 502)
+        self.assertTrue(path.exists())
+        self.assertTrue(manifest.exists())
+        with patch.object(main, "trash_transfer_backup", new=AsyncMock()):
+            self.assertEqual(self.client.request("DELETE", url, json={"confirmed": True}, headers=self.headers).status_code, 200)
+        self.assertFalse(path.exists())
+        self.assertFalse(manifest.exists())
+
+    def test_drive_trash_verifies_job_folder_before_patching(self):
+        identifier, _ = self.record("complete")
+        record = {"id": identifier, "stage": "complete", "drive_folder_id": "parent",
+                  "drive_backup_id": "child", "backup_name": "backup_" + identifier}
+        response = main.httpx.Response(200, request=main.httpx.Request("GET", "https://www.googleapis.com"),
+            json={"id": "child", "name": record["backup_name"], "parents": ["parent"],
+                  "mimeType": "application/vnd.google-apps.folder", "trashed": False})
+        trashed = main.httpx.Response(200, request=main.httpx.Request("PATCH", "https://www.googleapis.com"), json={"trashed": True})
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.get.return_value = response
+        client.patch.return_value = trashed
+        drive = {"folder": {"id": "parent"}, "token": {"access_token": "fake"}}
+        with patch.object(main, "validate_drive", new=AsyncMock(return_value=drive)), \
+             patch.object(main.httpx, "AsyncClient", return_value=client):
+            asyncio.run(main.trash_transfer_backup(record))
+            client.patch.assert_awaited_once_with("https://www.googleapis.com/drive/v3/files/child",
+                                                  params={"fields": "trashed"}, json={"trashed": True})
+            client.patch.reset_mock()
+            with self.assertRaises(main.HTTPException):
+                asyncio.run(main.trash_transfer_backup(dict(record, backup_name="different_" + identifier)))
+            client.patch.assert_not_called()
+
+    def test_active_transfer_cannot_be_deleted(self):
+        identifier, _ = self.record("running")
+        with patch.object(main, "trash_transfer_backup", new=AsyncMock()) as trash:
+            response = self.client.request("DELETE", "/api/jobs/" + identifier, json={"confirmed": True}, headers=self.headers)
+            self.assertEqual(response.status_code, 409)
+            trash.assert_not_called()
+
+    def test_source_outage_does_not_discard_target_progress(self):
+        identifier, body = self.record()
+        status = {"stage": "publishing", "entries_done": 370, "total_entries": 500, "worker_running": True}
+
+        def query(endpoint, _):
+            if endpoint == body.source:
+                raise OSError("disconnected")
+            return status
+
+        with patch.object(main.jobs, "status", side_effect=query):
+            with self.assertRaises(main.HTTPException):
+                asyncio.run(main.migration_status(identifier, body))
+        record = main.load_job(identifier, body)
+        self.assertEqual(record["stage"], "running")
+        self.assertEqual(record["last_status"]["target"]["entries_done"], 370)
+        self.assertIn("checked_at", record["last_status"]["target"])
+        self.assertNotIn("last_checked_at", record)
+
+    def test_delete_rechecks_a_blocked_job_using_matching_cached_connection(self):
+        identifier, body = self.record("blocked")
+        record = main.load_job(identifier, body)
+        record["last_status"] = {"target": {"stage": "waiting_for_source", "worker_running": True}}
+        main.persist_job(record)
+        url = f"/api/jobs/{identifier}"
+        with patch.object(main, "trash_transfer_backup", new=AsyncMock()) as trash:
+            self.assertEqual(self.client.request("DELETE", url, json={"confirmed": True}, headers=self.headers).status_code, 409)
+            trash.assert_not_called()
+            main.RESUME_CONNECTIONS["another-job"] = (body,)
+            for running, expected in ((True, 409), (False, 200)):
+                with patch.object(main.jobs, "status", return_value={"stage": "blocked", "worker_running": running}):
+                    self.assertEqual(self.client.request("DELETE", url, json={"confirmed": True}, headers=self.headers).status_code, expected)
+            trash.assert_awaited_once()
+        self.assertFalse(main.job_path(identifier).exists())
+
+    def test_blocked_job_without_a_drive_backup_allows_verified_empty_search(self):
+        identifier, _ = self.record("blocked")
+        record = {"id": identifier, "stage": "blocked", "drive_folder_id": "parent", "backup_name": "backup_" + identifier}
+        found = main.httpx.Response(200, request=main.httpx.Request("GET", "https://www.googleapis.com"), json={"files": []})
+        client = AsyncMock()
+        client.__aenter__.return_value = client
+        client.get.return_value = found
+        drive = {"folder": {"id": "parent"}, "token": {"access_token": "fake"}}
+        with patch.object(main, "validate_drive", new=AsyncMock(return_value=drive)), \
+             patch.object(main.httpx, "AsyncClient", return_value=client):
+            asyncio.run(main.trash_transfer_backup(record))
+        client.patch.assert_not_called()
+
+    def test_publication_accepts_only_a_byte_exact_source_prefix_in_growing_error_log(self):
+        path = main.DATA / "error_log"
+        original = b"source log\n"
+        path.write_bytes(original + b"target log\n")
+        path.chmod(0o640)
+        entry = {"path": "public_html/error_log", "type": "file", "mode": 0o640,
+                 "size": len(original), "sha256": hashlib.sha256(original).hexdigest()}
+        self.assertTrue(drive_worker.published_log_matches(path, entry))
+        self.assertFalse(drive_worker.published_log_matches(path, dict(entry, path="public_html/index.php")))
+        path.write_bytes(b"rewritten source log\n")
+        self.assertFalse(drive_worker.published_log_matches(path, entry))
+
+    def test_partial_recovery_keeps_untracked_subtrees_private(self):
+        home = main.DATA / "account"
+        for directory in ("known", "other"):
+            path = home / "public_html" / directory
+            path.mkdir(mode=0o700, parents=True)
+            path.chmod(0o700)
+        extra = home / "public_html" / "other" / "local-only.txt"
+        extra.write_text("local data")
+        manifest = {"folders": ["public_html"], "entries": [
+            {"path": "public_html/" + directory, "type": "directory", "mode": 0o755}
+            for directory in ("known", "other")
+        ]}
+        with patch.object(drive_worker, "HOME", home):
+            recovered = drive_worker.private_recovery_directories(manifest)
+        self.assertEqual(list(recovered), ["public_html/known"])
+        self.assertEqual(extra.read_text(), "local data")
+
+    def test_resume_uses_staged_backup_only_for_mail_format_conflict(self):
+        identifier, body = self.record("blocked")
+        record = main.load_job(identifier, body)
+        target = {"stage": "publication_blocked", "conflict_count": 1}
+        url = "/api/jobs/" + identifier + "/resume-publication"
+        with patch.object(main.jobs, "publish") as publish, patch.object(main, "begin_monitor") as monitor:
+            for stage, expected in (("waiting_for_source", 409), ("publication_blocked", 200)):
+                record["last_status"] = {"target": dict(target, stage=stage, conflicts=["mail/mailbox_format.cpanel"])}
+                main.persist_job(record)
+                connections = main.Connections.model_validate(self.body())
+                main.RESUME_CONNECTIONS[identifier] = (connections,)
+                response = self.client.post(url, headers=self.headers)
+                self.assertEqual(response.status_code, expected, response.text)
+                if expected == 409:
+                    publish.assert_not_called()
+            publish.assert_called_once_with(body.target, identifier, align_mail=True)
+            monitor.assert_called_once()
+            self.assertNotIn(identifier, main.RESUME_CONNECTIONS)
+        self.assertEqual(main.load_job(identifier, body)["stage"], "running")
+
+    def test_saved_inventory_can_be_paged_without_server_credentials(self):
+        identifier, body = self.record("complete")
+        entries = [{"path": f"public_html/{i}", "type": "file", "size": i} for i in range(105)]
+        with patch.object(main.jobs, "file_list", return_value={"entries": entries}) as remote:
+            main.cache_inventory(identifier, body, target_first=True)
+            remote.assert_called_once_with(body.target, identifier, inventory=True)
+            remote.reset_mock()
+            response = self.client.get(f"/api/jobs/{identifier}/files?offset=100")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json(), {"entries": entries[100:], "total": 105, "offset": 100})
+            remote.assert_not_called()
+
+    def test_retry_reuses_job_id_and_connection(self):
+        identifier, body = self.record("blocked")
+        main.RESUME_CONNECTIONS[identifier] = (body,)
+        source = {"stage": "blocked", "error": "SOURCE_CHANGED_DURING_ARCHIVE", "worker_running": False}
+        target = {"stage": "blocked", "error": "STOP_REQUESTED", "worker_running": False}
+        with patch.object(main.jobs, "status", side_effect=lambda endpoint, _: source if endpoint == body.source else target), \
+             patch.object(main.jobs, "reset_archive_retry") as reset, \
+             patch.object(main.jobs, "launch"), patch.object(main, "begin_monitor"):
+            response = self.client.post(f"/api/jobs/{identifier}/retry", headers=self.headers)
+            self.assertEqual(self.client.post(f"/api/jobs/{identifier}/retry", headers=self.headers).status_code, 409)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["id"], identifier)
+        self.assertEqual([row["id"] for row in main.saved_jobs()], [identifier])
+        self.assertEqual(reset.call_count, 2)
+
+    def test_saved_connection_survives_memory_clear_and_is_removed_on_delete(self):
+        identifier, body = self.record("failed")
+        encrypted = main.job_path(identifier).with_suffix(".connection")
+        with tempfile.TemporaryDirectory() as keys, patch.dict(os.environ, {"CREDENTIAL_KEY_DIR": keys}):
+            main.save_connection(identifier, body)
+            main.RESUME_CONNECTIONS.clear()
+            self.assertEqual(main.job_connection(identifier).source.password.get_secret_value(), "source-secret")
+            self.assertNotIn(b"source-secret", encrypted.read_bytes())
+            self.assertNotIn("source-secret", self.client.get("/api/jobs").text)
+            self.assertTrue(self.client.get("/api/jobs").json()[0]["resume_ready"])
+            self.assertEqual(encrypted.stat().st_mode & 0o777, 0o600)
+            self.assertEqual((Path(keys) / "connection.key").stat().st_mode & 0o777, 0o600)
+            with patch.object(main, "ensure_drive", return_value={"folder": {"id": "configured-folder"}}), \
+                 patch.object(main.jobs, "prepare", side_effect=lambda *args, **kw: dict(args[2], stage="prepared")), \
+                 patch.object(main.jobs, "launch"), patch.object(main, "begin_monitor"):
+                self.assertEqual(self.client.post(f"/api/jobs/{identifier}/retry", headers=self.headers).status_code, 200)
+            record = main.load_job(identifier, body)
+            record["stage"] = "failed"
+            main.persist_job(record)
+            with patch.object(main, "trash_transfer_backup", new=AsyncMock()):
+                self.assertEqual(self.client.request("DELETE", f"/api/jobs/{identifier}", json={"confirmed": True}, headers=self.headers).status_code, 200)
+            self.assertFalse(encrypted.exists())
+
+    def test_retry_rejects_a_target_that_has_started_publication(self):
+        identifier, body = self.record("blocked")
+        main.RESUME_CONNECTIONS[identifier] = (body,)
+        with patch.object(main.jobs, "status", return_value={"stage": "publishing", "worker_running": False}), \
+             patch.object(main.jobs, "reset_archive_retry") as reset, patch.object(main.jobs, "launch") as launch:
+            response = self.client.post(f"/api/jobs/{identifier}/retry", headers=self.headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(main.load_job(identifier, body)["stage"], "blocked")
+        reset.assert_not_called()
+        launch.assert_not_called()
+
+    def test_retry_after_failed_setup_preserves_backup_identity(self):
+        identifier, body = self.record("failed")
+        record = main.load_job(identifier, body)
+        google = {"folder": {"id": "configured-folder"}}
+        url = f"/api/jobs/{identifier}/retry"
+        self.assertEqual(self.client.post(url, headers=self.headers).status_code, 409)
+        with patch.object(main, "ensure_drive", return_value=google), \
+             patch.object(main.jobs, "prepare", side_effect=lambda *_, **kw: dict(record, stage="prepared")) as prepare, \
+             patch.object(main.jobs, "launch"), patch.object(main, "begin_monitor"):
+            response = self.client.post(url, json=self.body(), headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual([row["id"] for row in main.saved_jobs()], [identifier])
+        self.assertEqual(prepare.call_args.args[2]["backup_name"], record["backup_name"])
+        self.assertTrue(prepare.call_args.kwargs["retry"])
+
+    def test_website_only_retry_uses_same_record_and_skips_mail_verification(self):
+        identifier, body = self.record("failed")
+        main.RESUME_CONNECTIONS[identifier] = (body,)
+        with patch.object(main, "ensure_drive", return_value={"folder": {"id": "configured-folder"}}), \
+             patch.object(main.jobs, "prepare", side_effect=lambda *args, **kw: dict(args[2], stage="prepared")) as prepare, \
+             patch.object(main.jobs, "launch"), patch.object(main, "begin_monitor"):
+            response = self.client.post(f"/api/jobs/{identifier}/retry?website_only=true", headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(prepare.call_args.args[0].folders, ["public_html"])
+        self.assertEqual([row["id"] for row in main.saved_jobs()], [identifier])
+
+        async def finish():
+            main.begin_monitor(identifier, body)
+            await main.MONITORS[identifier]
+
+        with patch.object(main.jobs, "status", return_value={"stage": "complete"}), \
+             patch.object(main, "cache_inventory"), patch.object(main, "verify_mail") as verify:
+            asyncio.run(finish())
+            verify.assert_not_called()
+        self.assertEqual(main.load_job(identifier, body)["stage"], "complete")
+
     def test_old_page_can_refresh_its_token_without_executing_rejected_start(self):
         stale = self.headers.copy()
         with patch.object(main, 'TOKEN', 'replacement-server-token'), patch.object(main.jobs, 'prepare') as prepare:
@@ -175,6 +424,44 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertEqual(row['stage'], 'verification_required')
         self.assertFalse(row['mail_verification']['matching'])
         self.assertFalse(row['monitoring'])
+
+    def test_mdbox_verification_waits_for_all_folders_after_activation(self):
+        identifier, body = self.record("files_complete")
+
+        def mail(count):
+            return {"accounts": [{"email": "info@example.com", "folders": [
+                {"mailbox": "INBOX", "messages": count, "vsize": count * 100},
+            ]}], "messages": count}
+
+        target_reads = iter(map(mail, (0, 0, 3, 7)))
+        with patch.object(main.jobs, "status", return_value={"stage": "complete", "mdbox_storage_files_verified": 1}), \
+             patch.object(main.jobs, "mail_status", side_effect=lambda endpoint, _: mail(7) if endpoint == body.source else next(target_reads)), \
+             patch.object(main.jobs, "enable_mdbox_mailboxes") as activate, \
+             patch.object(main.asyncio, "sleep") as sleep:
+            result = asyncio.run(main.verify_mail(identifier, body))
+
+        activate.assert_called_once_with(body.target, identifier)
+        self.assertEqual([call.args[0] for call in sleep.await_args_list], [2, 5])
+        self.assertTrue(result["matching"])
+        self.assertEqual(main.load_job(identifier, body)["stage"], "complete")
+
+    def test_mail_verification_rechecks_a_nonempty_folder_with_zero_bytes(self):
+        identifier, body = self.record("files_complete")
+
+        def mail(spam_count):
+            return {"accounts": [{"email": "info@example.com", "folders": [
+                {"mailbox": "INBOX", "messages": 101, "vsize": 2055819},
+                {"mailbox": "INBOX.spam", "messages": spam_count, "vsize": 0},
+            ]}], "messages": 101 + spam_count}
+
+        target_reads = iter((mail(16), mail(0)))
+        with patch.object(main.jobs, "status", return_value={"stage": "complete"}), \
+             patch.object(main.jobs, "mail_status", side_effect=lambda endpoint, _: mail(0) if endpoint == body.source else next(target_reads)), \
+             patch.object(main.asyncio, "sleep") as sleep:
+            result = asyncio.run(main.verify_mail(identifier, body))
+        sleep.assert_awaited_once_with(5)
+        self.assertTrue(result["matching"])
+        self.assertEqual(result["target"]["messages"], 101)
 
     def test_reconnect_finishes_a_completed_remote_job_without_restarting_it(self):
         identifier = "a" * 24
@@ -241,9 +528,13 @@ class TransferHistoryTests(unittest.TestCase):
             return {"accounts": []}
         # One mail call writes so the mocked remote boundary remains deterministic.
         with patch.object(main.jobs, "status", return_value={"stage": "complete"}), \
-             patch.object(main.jobs, "mail_status", side_effect=lambda endpoint, key: mail(endpoint, key) if endpoint == body.source else {"accounts": []}):
+             patch.object(main.jobs, "mail_status", side_effect=lambda endpoint, key: mail(endpoint, key) if endpoint == body.source else {"accounts": []}), \
+             patch.object(main.jobs, "clean_target_copies", return_value={"cleaned": True}) as cleanup:
             asyncio.run(main.verify_mail(identifier, body))
         self.assertEqual(main.load_job(identifier, body)["drive_backup_id"], "backup-created-during-verification")
+        self.assertTrue(main.load_job(identifier, body)["target_cleanup"]["cleaned"])
+        cleanup.assert_called_once_with(body.target, identifier, "backup-created-during-verification",
+                                        main.load_job(identifier, body).get("backup_name"))
 
     def test_status_preserves_failed_verification(self):
         identifier, body = self.record("verification_required")
@@ -476,40 +767,143 @@ class TransferHistoryTests(unittest.TestCase):
             self.assertEqual(main.google_connection["folder"]["id"], "good")
         self.assertEqual(installed, [{}, {}])
 
-    def check_mail_format(self, existing_message):
+    def check_mail_format(self, existing_message, quota=b'0S,0C\n0 0\n', capacity_error=None):
         home = main.DATA / 'account'
         mail = home / 'mail'
         mail.mkdir(parents=True)
+        (home / 'etc').mkdir()
         marker = mail / 'mailbox_format.cpanel'
         marker.write_bytes(b'maildir')
+        quota_file = mail / 'maildirsize'
+        quota_file.write_bytes(quota)
         identifier = '1' * 24
         job = home / '.cpanel-migration' / identifier
         staging = job / 'staging/mail'
         staging.mkdir(parents=True)
         (staging / 'mailbox_format.cpanel').write_bytes(b'mdbox')
-        manifest = {'job': identifier, 'folders': ['mail'], 'entries': [{'path': 'mail/mailbox_format.cpanel', 'mode': 0o640, 'sha256': hashlib.sha256(b'mdbox').hexdigest()}]}
+        manifest = {'job': identifier, 'folders': ['etc', 'mail'], 'entries': [
+            {'path': 'mail/mailbox_format.cpanel', 'type': 'file', 'size': len(b'mdbox'),
+             'mode': 0o640, 'sha256': hashlib.sha256(b'mdbox').hexdigest()}]}
         (job / 'manifest.json').write_text(json.dumps(manifest))
         (job / 'status.json').write_text(json.dumps({'stage': 'staged_verified'}))
         if existing_message:
             (mail / 'new').mkdir()
             (mail / 'new/message').write_bytes(b'keep this message')
-        with patch.multiple(drive_worker, HOME=home, JOB=job), patch.object(drive_worker, 'cpanel_api', return_value=[]), patch.object(drive_worker, 'require_capacity'):
-            if existing_message:
-                with self.assertRaisesRegex(RuntimeError, 'TARGET_MAIL_DATA_ALREADY_EXISTS'):
-                    drive_worker.approve_mail_format({'expected_target_sha256': hashlib.sha256(b'maildir').hexdigest()})
+        with patch.multiple(drive_worker, HOME=home, JOB=job), patch.object(drive_worker, 'cpanel_api', return_value=[]), patch.object(drive_worker, 'require_capacity', side_effect=capacity_error):
+            if existing_message or quota != b'0S,0C\n0 0\n' or capacity_error:
+                with self.assertRaisesRegex(RuntimeError, str(capacity_error or 'TARGET_MAIL_DATA_ALREADY_EXISTS')):
+                    drive_worker.publish()
                 self.assertEqual(marker.read_bytes(), b'maildir')
-                self.assertEqual((mail / 'new/message').read_bytes(), b'keep this message')
+                if existing_message:
+                    self.assertEqual((mail / 'new/message').read_bytes(), b'keep this message')
+                self.assertEqual(quota_file.read_bytes(), quota)
                 self.assertFalse((job / 'original-mailbox_format.cpanel').exists())
             else:
-                drive_worker.approve_mail_format({'expected_target_sha256': hashlib.sha256(b'maildir').hexdigest()})
+                self.assertEqual(drive_worker.publish()['stage'], 'complete')
                 self.assertEqual(marker.read_bytes(), b'mdbox')
                 self.assertEqual((job / 'original-mailbox_format.cpanel').read_bytes(), b'maildir')
+                self.assertEqual((job / 'empty-target-mail-indexes/maildirsize').read_bytes(), quota)
 
     def test_empty_target_mail_format_is_backed_up_before_alignment(self):
         self.check_mail_format(False)
 
     def test_target_message_blocks_format_change_without_touching_data(self):
         self.check_mail_format(True)
+
+    def test_nonempty_quota_counter_blocks_format_change(self):
+        self.check_mail_format(False, b'0S,0C\n10 1\n')
+
+    def test_publication_capacity_is_checked_before_format_change(self):
+        self.check_mail_format(False, capacity_error=RuntimeError('INSUFFICIENT_CAPACITY'))
+
+    def test_target_mailbox_quota_is_checked_before_format_change(self):
+        plan = {'conflict_count': 1, 'conflicts': ['mail/mailbox_format.cpanel']}
+        mailbox = {'email': 'info@example.com', 'exists': False, 'quota_bytes': 10 * 1024 ** 3}
+        with patch.object(drive_worker, 'publication_plan', return_value=plan), \
+                patch.object(drive_worker, 'JOB', main.DATA), \
+                patch.object(drive_worker, 'staged_manifest', return_value={}), \
+                patch.object(drive_worker, 'mailbox_plan', return_value=[mailbox]), \
+                patch.object(drive_worker, 'cpanel_api', return_value=str(1024 ** 3)), \
+                patch.object(drive_worker, 'approve_mail_format') as approve:
+            with self.assertRaisesRegex(RuntimeError, 'TARGET_MAILBOX_QUOTA_LIMIT'):
+                drive_worker.publish()
+            approve.assert_not_called()
+
+    def test_source_quota_adaptation_uses_live_size_and_archive_size(self):
+        home = main.DATA / 'account'
+        metadata = home / 'etc/example.com'
+        mailbox = home / 'mail/example.com/info'
+        metadata.mkdir(parents=True)
+        mailbox.mkdir(parents=True)
+        (metadata / 'passwd').write_text('info:x\n')
+        (metadata / 'quota').write_text('info:10737418240\n')
+        (mailbox / 'message').write_bytes(b'x' * 100)
+        policy = {'limit_mib': 1024, 'existing': []}
+        with patch.object(drive_worker, 'HOME', home), patch.object(drive_worker, 'cpanel_api') as api:
+            entries = drive_worker.snapshot(['etc', 'mail'], hashes=False)
+            api.return_value = [{'vsize': 200}]
+            proof = drive_worker.source_mail_quota_adjustments(entries, policy)
+            self.assertEqual(proof['info@example.com'], {
+                'source_quota_bytes': 10 * 1024 ** 3, 'used_bytes': 200, 'target_quota_mib': 1024})
+            api.return_value = [{'vsize': 1024 ** 3}]
+            with self.assertRaisesRegex(RuntimeError, 'TARGET_MAILBOX_DATA_EXCEEDS_QUOTA'):
+                drive_worker.source_mail_quota_adjustments(entries, policy)
+
+    def test_publication_records_adjusted_quota_and_keeps_target_counter(self):
+        home = main.DATA / 'account'
+        job = main.DATA / 'job'
+        job.mkdir()
+        (home / 'etc/example.com').mkdir(parents=True)
+        mailbox = home / 'mail/example.com/info'
+        mailbox.mkdir(parents=True)
+        address = 'info@example.com'
+        quota = 10 * 1024 ** 3
+        proof = {'source_quota_bytes': quota, 'used_bytes': 200, 'target_quota_mib': 1024}
+        manifest = {'folders': ['etc', 'mail'], 'entries': [], 'mail_quota_adjustments': {address: proof}}
+        box = {'email': address, 'user': 'info', 'domain': 'example.com', 'exists': False,
+               'quota_bytes': quota, 'password_hash': 'test-hash'}
+        plan = {'conflict_count': 0}
+
+        def cpanel(module, function, arguments):
+            self.assertEqual((module, function), ('Email', 'add_pop'))
+            self.assertIn('quota=1024', arguments)
+            (home / 'etc/example.com/quota').write_text('info:1073741824\n')
+            (home / 'etc/example.com/passwd').write_text(
+                f'info:x:{os.getuid()}:{os.getgid()}::{mailbox}:\n')
+            (mailbox / 'maildirsize').write_bytes(b'1073741824S,0C\n0 0\n')
+
+        with patch.multiple(drive_worker, HOME=home, JOB=job), \
+                patch.object(drive_worker, 'publication_plan', return_value=plan), \
+                patch.object(drive_worker, 'staged_manifest', return_value=manifest), \
+                patch.object(drive_worker, 'mailbox_plan', side_effect=[[box], [dict(box, exists=True)]]), \
+                patch.object(drive_worker, 'maximum_mailbox_quota_mib', return_value=1024), \
+                patch.object(drive_worker, 'cpanel_api', side_effect=cpanel), \
+                patch.object(drive_worker, 'require_capacity'):
+            result = drive_worker.publish()
+        self.assertEqual(result['stage'], 'complete')
+        self.assertEqual(result['mail_quota_adjustments'], {address: proof})
+        self.assertIn('mail/example.com/info/maildirsize', result['preserved_target_paths'])
+        self.assertEqual((mailbox / 'maildirsize').read_bytes(), b'1073741824S,0C\n0 0\n')
+
+    def test_empty_mailbox_recovery_keeps_quota_and_backs_up_folder_index(self):
+        home = main.DATA / 'account'
+        job = main.DATA / 'job'
+        root = 'mail/example.com/info'
+        quota_path = root + '/maildirsize'
+        index_path = root + '/.Junk/dovecot-uidlist'
+        (home / index_path).parent.mkdir(parents=True)
+        (home / quota_path).write_bytes(b'1073741824S,0C\n0 0\n')
+        (home / index_path).write_bytes(b'initial index')
+        plan = {'conflict_count': 2, 'conflicts': [quota_path, index_path]}
+        boxes = [{'domain': 'example.com', 'user': 'info', 'exists': True}]
+        with patch.multiple(drive_worker, HOME=home, JOB=job), \
+                patch.object(drive_worker, 'staged_manifest'), \
+                patch.object(drive_worker, 'mailbox_plan', return_value=boxes), \
+                patch.object(drive_worker, 'mail_status', return_value={'messages': 0}):
+            self.assertEqual(drive_worker.back_up_empty_mailbox_metadata(plan), [quota_path])
+        self.assertTrue((home / quota_path).is_file())
+        self.assertFalse((home / index_path).exists())
+        self.assertEqual((job / 'recovered-empty-mailbox-metadata' / index_path).read_bytes(), b'initial index')
 
 
 if __name__ == "__main__":

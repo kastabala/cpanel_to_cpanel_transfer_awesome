@@ -18,6 +18,7 @@ import configparser
 
 
 ROOTS = ("public_html", "etc", "mail")
+MIB = 1024 ** 2
 HOME = Path(os.path.expanduser("~")).resolve()
 JOB = None
 
@@ -52,6 +53,44 @@ def check_stop():
         raise RuntimeError("STOP_REQUESTED")
 
 
+def archive_retry_allowed(side, current):
+    if current.get("worker_running"):
+        return False
+    stage, error = current.get("stage"), current.get("error")
+    if stage == "prepared":
+        return True
+    if side == "target":
+        return stage in ("waiting_for_source", "downloading") or (
+            stage == "blocked" and error in ("STOP_REQUESTED", "SOURCE_UPLOAD_WAIT_EXPIRED", "DRIVE_TRANSFER_FAILED"))
+    return side == "source" and (
+        stage == "uploaded" or (stage == "blocked" and error in (
+            "STOP_REQUESTED", "SOURCE_CHANGED_DURING_HASH", "SOURCE_CHANGED_DURING_ARCHIVE",
+            "SOURCE_CHANGED_RESCAN_REQUIRED", "SOURCE_FILES_KEEP_CHANGING", "DRIVE_TRANSFER_FAILED")))
+
+
+def reset_archive_retry(options):
+    previous = json.loads((JOB / "status.json").read_text())
+    if not archive_retry_allowed(options["side"], previous):
+        raise RuntimeError("UNSAFE_ARCHIVE_RETRY")
+    if options["side"] == "target" and any((JOB / name).exists() or (JOB / name).is_symlink()
+                                            for name in ("staging", "manifest.json")):
+        raise RuntimeError("TARGET_ALREADY_STAGED")
+    if previous["stage"] != "uploaded":
+        install_worker(options["worker_code"])
+        marker = JOB / "stop.requested"
+        if marker.exists():
+            marker.unlink()
+        return state("prepared")
+    return previous
+
+
+def install_worker(code):
+    temporary = JOB / "worker.py.new"
+    with open(str(temporary), "x") as stream:
+        stream.write(code)
+    os.replace(str(temporary), str(JOB / "worker.py"))
+
+
 def private_directory(path, create=False):
     if path.exists() or path.is_symlink():
         attr = path.lstat()
@@ -65,7 +104,7 @@ def private_directory(path, create=False):
         raise RuntimeError("JOB_DIRECTORY_NOT_FOUND")
 
 
-def snapshot(roots, hashes=True):
+def snapshot(roots, hashes=True, on_file=None):
     entries = []
     seen = set()
     for root in roots:
@@ -73,6 +112,8 @@ def snapshot(roots, hashes=True):
         if not base.is_dir() or base.is_symlink():
             raise RuntimeError("SELECTED_ROOT_NOT_A_DIRECTORY")
         def scan_error(error):
+            if isinstance(error, FileNotFoundError):
+                raise error
             raise RuntimeError("SOURCE_DIRECTORY_NOT_READABLE")
         for directory, names, files in os.walk(str(base), followlinks=False, onerror=scan_error):
             paths = [Path(directory)] + [Path(directory) / name for name in names + files]
@@ -98,6 +139,8 @@ def snapshot(roots, hashes=True):
                         after = path.lstat()
                         if (after.st_size, after.st_mtime_ns, after.st_ino) != (attr.st_size, attr.st_mtime_ns, attr.st_ino):
                             raise RuntimeError("SOURCE_CHANGED_DURING_HASH")
+                    if on_file:
+                        on_file()
                 else:
                     raise RuntimeError("UNSUPPORTED_SPECIAL_FILE")
                 entries.append(entry)
@@ -108,6 +151,22 @@ def metadata(entries):
     return sorted((e["path"], e["type"], e["size"], e["mtime_ns"], e["mode"], e.get("link")) for e in entries)
 
 
+def source_archive_space(roots, entries):
+    manifest_entries = [dict(entry, sha256="0" * 64) if entry["type"] == "file" else entry
+                        for entry in entries]
+    manifest_bytes = len(json.dumps({"job": JOB.name, "folders": roots, "entries": manifest_entries}))
+    # Count the private manifest, its TAR copy and the fixed TAR/GPG overhead.
+    required = 2 * manifest_bytes + 64 * 1024 * 1024
+    with tarfile.open(fileobj=io.BytesIO(), mode="w", format=tarfile.PAX_FORMAT) as probe:
+        for entry in entries:
+            info = probe.gettarinfo(str(HOME / entry["path"]), arcname=entry["path"])
+            header = info.tobuf(format=probe.format, encoding=probe.encoding, errors=probe.errors)
+            required += max(2048, len(header))
+            if entry["type"] == "file":
+                required += (entry["size"] + 511) // 512 * 512
+    return required
+
+
 def prepare(options):
     roots = options.get("folders", list(ROOTS))
     if not roots or len(set(roots)) != len(roots) or any(root not in ROOTS for root in roots):
@@ -116,15 +175,34 @@ def prepare(options):
     parent = HOME / ".cpanel-migration"
     private_directory(parent, create=True)
     private_directory(JOB, create=True)
-    atomic_json(JOB / "selection.json", {"folders": roots})
+    if options.get("retry"):
+        job_lock = open(str(JOB / "worker.lock"), "a")
+        fcntl.flock(job_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        previous = JOB / "backup.json"
+        if any((JOB / name).exists() for name in ("archive.json", "manifest.json", "payload.tar.gpg", "staging")):
+            raise RuntimeError("JOB_ALREADY_STARTED")
+        if previous.exists():
+            identity = json.loads(previous.read_text())
+            submitted = options.get("identity")
+            if (not submitted or dict(identity, folders=submitted.get("folders")) != submitted
+                    or not set(roots).issubset(identity.get("folders", []))):
+                raise RuntimeError("BACKUP_IDENTITY_MISMATCH")
+        partial = JOB / "rclone.zip"
+        if partial.is_file() and not partial.is_symlink():
+            partial.unlink()
+    atomic_json(JOB / "selection.json", {"folders": roots, "compressed": options.get("compressed") is True,
+                "mail_quota_policy": options.get("mail_quota_policy")})
     if options.get("identity"):
         identity = options["identity"]
         if identity.get("id") != JOB.name or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", identity.get("backup_name", "")):
             raise RuntimeError("INVALID_BACKUP_IDENTITY")
         atomic_json(JOB / "backup.json", identity)
     if options.get("worker_code"):
-        with open(str(JOB / "worker.py"), "x") as stream:
-            stream.write(options["worker_code"])
+        if options.get("retry"):
+            install_worker(options["worker_code"])
+        else:
+            with open(str(JOB / "worker.py"), "x") as stream:
+                stream.write(options["worker_code"])
     return state("prepared", folders=roots)
 
 
@@ -177,8 +255,12 @@ def configure_drive(options):
     config = "[transfer]\ntype = drive\nscope = drive.file\nclient_id = {client_id}\nclient_secret = {client_secret}\nroot_folder_id = {folder_id}\ntoken = {token}\n".format(
         client_id=options["client_id"], client_secret=options["client_secret"], folder_id=options["folder_id"], token=json.dumps(options["token"]))
     filename = JOB / "rclone.conf"
-    with open(str(filename), "x") as stream:
-        stream.write(config)
+    if options.get("retry") and filename.exists():
+        if filename.is_symlink() or drive_config()["folder"]["id"] != options["folder_id"]:
+            raise RuntimeError("BACKUP_FOLDER_MISMATCH")
+    else:
+        with open(str(filename), "x") as stream:
+            stream.write(config)
     remote_copy_command(["lsf", "transfer:", "--max-depth", "1"], "drive_connection")
     return {"status": "PASS"}
 
@@ -187,6 +269,7 @@ def remote_copy_command(arguments, stage):
     command = [rclone_binary(), "--config", str(JOB / "rclone.conf"), "--stats", "1s", "--use-json-log",
                "--log-level", "INFO", "--retries", "3", "--low-level-retries", "5"] + arguments
     log = open(str(JOB / "transfer.log"), "ab")
+    start_offset = log.tell()
     process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log)
     try:
         while process.poll() is None:
@@ -196,7 +279,7 @@ def remote_copy_command(arguments, stage):
             progress = {}
             try:
                 with open(str(JOB / "transfer.log"), "rb") as stream:
-                    stream.seek(max(0, os.fstat(stream.fileno()).st_size - 32768))
+                    stream.seek(max(start_offset, os.fstat(stream.fileno()).st_size - 32768))
                     for line in stream.read().splitlines():
                         try:
                             item = json.loads(line)
@@ -280,11 +363,13 @@ def drive_config():
 
 def file_list(options):
     entries = [entry for entry in json.loads((JOB / "manifest.json").read_text())["entries"] if entry["type"] != "directory"]
+    if options.get("inventory") is True:
+        return {"entries": [{key: entry[key] for key in ("path", "type", "size")} for entry in entries]}
     offset = max(0, int(options.get("offset", 0)))
     return {"total": len(entries), "offset": offset, "entries": entries[offset:offset + 100]}
 
 
-def backup_folder_id():
+def backup_folder_id(prefix=None):
     try:
         result = subprocess.run([rclone_binary(), "--config", str(JOB / "rclone.conf"), "lsjson", "transfer:", "--dirs-only", "--max-depth", "1"],
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -293,10 +378,54 @@ def backup_folder_id():
         folders = json.loads(result.stdout)
         if not isinstance(folders, list):
             return None
-        name = backup_prefix()[len("transfer:"):-1]
+        name = (prefix or backup_prefix())[len("transfer:"):-1]
         return next((item["ID"] for item in folders if isinstance(item, dict) and item.get("Name") == name), None)
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
         return None
+
+
+def clean_target_copies(options):
+    status = json.loads((JOB / "status.json").read_text())
+    if status.get("stage") != "complete" or type(status.get("files_verified")) is not int:
+        raise RuntimeError("TARGET_PUBLICATION_NOT_VERIFIED")
+    archive = JOB / "payload.tar.gpg"
+    staging = JOB / "staging"
+    if archive.is_symlink() or (archive.exists() and not archive.is_file()):
+        raise RuntimeError("UNSAFE_CLEANUP_PATH")
+    if staging.is_symlink() or (staging.exists() and not staging.is_dir()):
+        raise RuntimeError("UNSAFE_CLEANUP_PATH")
+    if not archive.exists() and not staging.exists():
+        return {"cleaned": True}
+
+    backup_id = options.get("backup_id")
+    descriptor = json.loads((JOB / "archive.json").read_text())
+    prefix = backup_prefix()
+    legacy_name = options.get("backup_name")
+    if legacy_name and not (JOB / "backup.json").exists():
+        if (not isinstance(legacy_name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", legacy_name)
+                or not legacy_name.endswith("_" + JOB.name)):
+            raise RuntimeError("CLEANUP_DRIVE_BACKUP_NOT_VERIFIED")
+        prefix = "transfer:" + legacy_name + "/"
+    if (not isinstance(backup_id, str) or not re.fullmatch(r"[\w-]+", backup_id, re.ASCII)
+            or descriptor.get("job") != JOB.name or type(descriptor.get("bytes")) is not int
+            or descriptor["bytes"] <= 0 or backup_folder_id(prefix) != backup_id):
+        raise RuntimeError("CLEANUP_DRIVE_BACKUP_NOT_VERIFIED")
+    rclone = [rclone_binary(), "--config", str(JOB / "rclone.conf"), "--retries", "2"]
+    try:
+        remote_descriptor = subprocess.check_output(rclone + ["cat", prefix + "archive.json"],
+                                                    stderr=subprocess.DEVNULL, timeout=60)
+        objects = subprocess.check_output(rclone + ["lsjson", prefix, "--files-only", "--max-depth", "1"],
+                                          stderr=subprocess.DEVNULL, timeout=60)
+        sizes = [item.get("Size") for item in json.loads(objects) if item.get("Name") == archive.name]
+        if json.loads(remote_descriptor) != descriptor or sizes != [descriptor["bytes"]]:
+            raise ValueError()
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        raise RuntimeError("CLEANUP_DRIVE_BACKUP_NOT_VERIFIED")
+    if staging.exists():
+        shutil.rmtree(str(staging))
+    if archive.exists():
+        archive.unlink()
+    return {"cleaned": True}
 
 
 def index_existing_backup(options):
@@ -332,18 +461,48 @@ def preflight(options):
             quota = result["data"]
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
-    return {"bytes": sum(entry["size"] for entry in entries if entry["type"] == "file"),
+    result = {"bytes": sum(entry["size"] for entry in entries if entry["type"] == "file"),
             "files": sum(entry["type"] == "file" for entry in entries), "entries": len(entries),
             "physical_free_bytes": vfs.f_bavail * vfs.f_frsize, "physical_free_inodes": vfs.f_favail,
             "quota": quota, "home_writable": os.access(str(HOME), os.W_OK | os.X_OK),
             "folders": roots}
+    if options.get("archive_budget"):
+        result["archive_bytes"] = source_archive_space(roots, entries)
+        try:
+            require_capacity(result["archive_bytes"], 40)
+        except CapacityError as error:
+            if error.capacity["resource"] != "disk":
+                raise
+            manifest_entries = [dict(entry, sha256="0" * 64) if entry["type"] == "file" else entry for entry in entries]
+            result["archive_bytes"], _ = compressed_archive_space(roots, manifest_entries)
+            # Actual hashes can compress less well than the fixed placeholders in this estimate.
+            result["archive_bytes"] += result["files"] * 80
+            result["archive_compressed"] = True
+        binary = Path(rclone_binary())
+        result["rclone_available"] = binary.is_file() and not binary.is_symlink() and os.access(str(binary), os.X_OK)
+    elif "etc" in roots and "mail" in roots:
+        limit = maximum_mailbox_quota_mib()
+        if limit:
+            boxes = cpanel_api("Email", "list_pops", ("no_validate=1", "skip_main=1"))
+            if not isinstance(boxes, list):
+                raise RuntimeError("TARGET_MAILBOX_LIST_NOT_VERIFIED")
+            result["mail_quota_policy"] = {"limit_mib": limit, "existing": [box["email"] for box in boxes]}
+    return result
+
+
+class CapacityError(RuntimeError):
+    def __init__(self, code, resource, available, required):
+        super().__init__(code)
+        self.capacity = {"resource": resource, "available": max(0, available), "required": required}
 
 
 def require_capacity(required_bytes, required_inodes):
     """Both the filesystem and the account quota must accommodate this write."""
     vfs = os.statvfs(str(HOME))
-    if vfs.f_bavail * vfs.f_frsize < required_bytes or vfs.f_favail < required_inodes:
-        raise RuntimeError("INSUFFICIENT_FILESYSTEM_CAPACITY")
+    for resource, available, required in (("disk", vfs.f_bavail * vfs.f_frsize, required_bytes),
+                                          ("inodes", vfs.f_favail, required_inodes)):
+        if available < required:
+            raise CapacityError("INSUFFICIENT_FILESYSTEM_CAPACITY", resource, available, required)
     try:
         call = subprocess.run(["uapi", "--output=json", "Quota", "get_local_quota_info"],
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
@@ -353,11 +512,13 @@ def require_capacity(required_bytes, required_inodes):
             raise ValueError()
         quota = result["data"]
         # cPanel reports a null limit for an unlimited quota; absent fields are not proof.
-        for limit_key, used_key, needed in (("byte_limit", "bytes_used", required_bytes),
-                                             ("inode_limit", "inodes_used", required_inodes)):
+        for resource, limit_key, used_key, needed in (("disk", "byte_limit", "bytes_used", required_bytes),
+                                                      ("inodes", "inode_limit", "inodes_used", required_inodes)):
             limit, used = quota[limit_key], quota[used_key]
-            if limit is not None and int(limit) > 0 and int(limit) - int(used) < needed:
-                raise RuntimeError("INSUFFICIENT_ACCOUNT_CAPACITY")
+            if limit is not None and int(limit) > 0:
+                available = int(limit) - int(used)
+                if available < needed:
+                    raise CapacityError("INSUFFICIENT_ACCOUNT_CAPACITY", resource, available, needed)
     except RuntimeError:
         raise
     except (OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired):
@@ -397,14 +558,113 @@ def import_key(options):
 
 
 def archive():
-    roots = json.loads((JOB / "selection.json").read_text())["folders"]
-    state("hashing")
-    entries = snapshot(roots)
+    for attempt in range(3):
+        check_stop()
+        try:
+            return archive_once()
+        except RuntimeError as error:
+            if str(error) not in ("SOURCE_CHANGED_DURING_HASH", "SOURCE_CHANGED_DURING_ARCHIVE", "SOURCE_CHANGED_RESCAN_REQUIRED"):
+                raise
+        if attempt < 2:
+            state("retrying_archive", attempt=attempt + 2, attempts=3)
+            for unused in range(2 ** (attempt + 1)):
+                check_stop()
+                time.sleep(1)
+    raise RuntimeError("SOURCE_FILES_KEEP_CHANGING")
+
+
+def archive_snapshot(roots, **options):
+    try:
+        return snapshot(roots, **options)
+    except FileNotFoundError:
+        raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
+
+
+class ArchiveOutput:
+    def __init__(self, output=None, limit=None):
+        self.output = output
+        self.limit = limit
+        self.size = 0
+
+    def write(self, block):
+        self.size += len(block)
+        if self.limit is not None and self.size > self.limit:
+            raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+        if self.output is not None:
+            self.output.write(block)
+        return len(block)
+
+
+def write_tar(output, entries, manifest, compressed, on_file=None):
+    mode = "w|gz" if compressed else "w|"
+    with tarfile.open(fileobj=output, mode=mode, format=tarfile.PAX_FORMAT, dereference=False) as archive_file:
+        info = tarfile.TarInfo("migration-manifest.json")
+        info.size, info.mode = len(manifest), 0o600
+        archive_file.addfile(info, io.BytesIO(manifest))
+        for entry in entries:
+            check_stop()
+            path = HOME / entry["path"]
+            try:
+                current = path.lstat()
+                if (current.st_size, current.st_mtime_ns, stat.S_IMODE(current.st_mode)) != (entry["size"], entry["mtime_ns"], entry["mode"]):
+                    raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+                archive_file.add(str(path), arcname=entry["path"], recursive=False)
+            except FileNotFoundError:
+                raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+            except OSError as error:
+                if str(error) == "unexpected end of data":
+                    raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+                raise
+            if on_file is not None and entry["type"] == "file":
+                on_file(entry)
+
+
+def compressed_archive_space(roots, entries, manifest=None):
+    if manifest is None:
+        manifest = json.dumps({"job": JOB.name, "folders": roots, "entries": entries}).encode()
+    counter = ArchiveOutput()
+    write_tar(counter, entries, manifest, compressed=True)
+    # Keep room for the separate manifest, encryption framing and job files.
+    return counter.size + len(manifest) + 16 * 1024 * 1024, counter.size
+
+
+def archive_once():
+    selection = json.loads((JOB / "selection.json").read_text())
+    roots = selection["folders"]
+    files_hashed = 0
+    last_report = time.monotonic()
+    state("hashing", files_done=0)
+
+    def report_hash():
+        nonlocal files_hashed, last_report
+        files_hashed += 1
+        check_stop()
+        now = time.monotonic()
+        if now - last_report >= 1:
+            state("hashing", files_done=files_hashed)
+            last_report = now
+
+    entries = archive_snapshot(roots, on_file=report_hash)
     total = sum(e["size"] for e in entries if e["type"] == "file")
     if (JOB / "payload.tar.gpg").exists():
         raise RuntimeError("ARCHIVE_ALREADY_EXISTS")
-    require_capacity(total + len(entries) * 4096 + 64 * 1024 * 1024, 10)
-    atomic_json(JOB / "manifest.json", {"job": JOB.name, "folders": roots, "entries": entries})
+    compressed = selection.get("compressed") is True
+    limit = None
+    manifest = {"job": JOB.name, "folders": roots, "entries": entries}
+    if selection.get("mail_quota_policy"):
+        manifest["mail_quota_adjustments"] = source_mail_quota_adjustments(entries, selection["mail_quota_policy"])
+    encoded_manifest = json.dumps(manifest).encode()
+    try:
+        if compressed:
+            state("measuring_archive")
+            needed, limit = compressed_archive_space(roots, entries, encoded_manifest)
+        else:
+            needed = source_archive_space(roots, entries)
+            needed += len(json.dumps(manifest.get("mail_quota_adjustments", {})).encode()) * 2
+        require_capacity(needed, 10)
+    except FileNotFoundError:
+        raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
+    atomic_json(JOB / "manifest.json", manifest)
     recipient = json.loads((JOB / "recipient.json").read_text())["fingerprint"]
     partial = JOB / "payload.tar.gpg.part"
     command = ["gpg", "--homedir", str(JOB / "gnupg"), "--batch", "--yes", "--trust-model", "always",
@@ -414,29 +674,22 @@ def archive():
     copied = 0
     files_done = 0
     last_update = 0
+
+    def report_file(entry):
+        nonlocal copied, files_done, last_update
+        copied += entry["size"]
+        files_done += 1
+        now = time.monotonic()
+        if now - last_update >= 0.5:
+            state("archiving", bytes_done=copied, total_bytes=total, files_done=files_done, current_file=entry["path"])
+            last_update = now
+
     try:
-        with tarfile.open(fileobj=process.stdin, mode="w|", format=tarfile.PAX_FORMAT, dereference=False) as output:
-            manifest = json.dumps({"job": JOB.name, "folders": roots, "entries": entries}, ensure_ascii=True).encode()
-            info = tarfile.TarInfo("migration-manifest.json")
-            info.size, info.mode = len(manifest), 0o600
-            output.addfile(info, io.BytesIO(manifest))
-            for entry in entries:
-                check_stop()
-                path = HOME / entry["path"]
-                current = path.lstat()
-                if (current.st_size, current.st_mtime_ns, stat.S_IMODE(current.st_mode)) != (entry["size"], entry["mtime_ns"], entry["mode"]):
-                    raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
-                output.add(str(path), arcname=entry["path"], recursive=False)
-                if entry["type"] == "file":
-                    copied += entry["size"]
-                    files_done += 1
-                if time.monotonic() - last_update >= 0.5:
-                    state("archiving", bytes_done=copied, total_bytes=total, files_done=files_done, current_file=entry["path"])
-                    last_update = time.monotonic()
+        write_tar(ArchiveOutput(process.stdin, limit), entries, encoded_manifest, compressed, report_file)
         process.stdin.close()
         if process.wait(timeout=120):
             raise RuntimeError("ENCRYPTION_FAILED")
-        if metadata(snapshot(roots, hashes=False)) != metadata(entries):
+        if metadata(archive_snapshot(roots, hashes=False)) != metadata(entries):
             raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
         final = JOB / "payload.tar.gpg"
         os.replace(str(partial), str(final))
@@ -469,7 +722,7 @@ def stage_archive():
     process = subprocess.Popen(["gpg", "--homedir", str(JOB / "gnupg"), "--batch", "--decrypt", str(encrypted)],
                                stdout=subprocess.PIPE, stderr=error_stream)
     try:
-        with tarfile.open(fileobj=process.stdout, mode="r|") as source:
+        with tarfile.open(fileobj=process.stdout, mode="r|*") as source:
             first = source.next()
             if first is None or first.name != "migration-manifest.json" or not first.isfile() or not 0 < first.size <= 32 * 1024 * 1024:
                 raise RuntimeError("INVALID_ARCHIVE_MANIFEST")
@@ -588,6 +841,111 @@ def mail_status():
     return {"accounts": result, "messages": sum(folder["messages"] for box in result for folder in box["folders"])}
 
 
+def maximum_mailbox_quota_mib():
+    try:
+        limit = str(cpanel_api("Email", "get_max_email_quota"))
+    except (RuntimeError, OSError, subprocess.TimeoutExpired):
+        return None
+    if limit.isdigit() and int(limit) > 0:
+        return int(limit) // MIB
+    return None
+
+
+def mailbox_quotas(path):
+    if not path.is_file() or path.is_symlink():
+        return {}
+    quotas = {}
+    for line in path.read_text().splitlines():
+        fields = line.split(":")
+        if len(fields) >= 2 and fields[1].isdigit():
+            quotas[fields[0]] = int(fields[1])
+    return quotas
+
+
+def source_mail_quota_adjustments(entries, policy):
+    limit_mib = policy["limit_mib"]
+    existing = set(policy["existing"])
+    files = {entry["path"]: entry for entry in entries if entry["type"] == "file"}
+    directories = {entry["path"] for entry in entries if entry["type"] == "directory"}
+    physical = {}
+    for relative, entry in files.items():
+        if relative.startswith("mail/"):
+            mailbox_root = "/".join(relative.split("/")[:3])
+            physical[mailbox_root] = physical.get(mailbox_root, 0) + entry["size"]
+    shared_storage = sum(size for root, size in physical.items() if root.startswith("mail/storage/"))
+    adjustments = {}
+    for relative in files:
+        parts = relative.split("/")
+        if len(parts) != 3 or parts[0] != "etc" or parts[2] != "passwd":
+            continue
+        domain = parts[1]
+        passwd = HOME / relative
+        quotas = mailbox_quotas(passwd.with_name("quota"))
+        for line in passwd.read_text().splitlines():
+            user = line.split(":")[0]
+            address = user + "@" + domain
+            quota = quotas.get(user)
+            if address in existing:
+                continue
+            if quota is None:
+                raise RuntimeError("SOURCE_MAILBOX_QUOTA_NOT_VERIFIED")
+            if 0 < quota <= limit_mib * MIB:
+                continue
+            if "mail/" + domain + "/" + user not in directories:
+                raise RuntimeError("SOURCE_MAILBOX_USAGE_NOT_VERIFIED")
+            try:
+                folders = cpanel_api("Mailboxes", "get_mailbox_status_list", ("account=" + address,))
+                if not folders:
+                    raise ValueError()
+                sizes = [int(folder["vsize"]) for folder in folders]
+                if any(size < 0 for size in sizes):
+                    raise ValueError()
+            except (RuntimeError, OSError, subprocess.TimeoutExpired, TypeError, ValueError, KeyError):
+                raise RuntimeError("SOURCE_MAILBOX_USAGE_NOT_VERIFIED")
+            used = max(sum(sizes), physical.get("mail/" + domain + "/" + user, 0) + shared_storage)
+            if used >= limit_mib * MIB:
+                raise RuntimeError("TARGET_MAILBOX_DATA_EXCEEDS_QUOTA")
+            adjustments[address] = {"source_quota_bytes": quota, "used_bytes": used, "target_quota_mib": limit_mib}
+    return adjustments
+
+
+def enable_mdbox_mailboxes():
+    manifest = staged_manifest()
+    if (not (JOB / "mail-format-approval.json").is_file()
+            or (HOME / "mail/mailbox_format.cpanel").read_text().strip() != "mdbox"):
+        raise RuntimeError("MDBOX_CONFIGURATION_NOT_AUTHORIZED")
+    if mail_status()["messages"]:
+        raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
+    markers = []
+    for box in mailbox_plan(manifest):
+        relative = "mail/" + box["domain"] + "/" + box["user"]
+        root = target_path(relative)
+        if not box["exists"] or root.is_symlink() or not root.is_dir():
+            raise RuntimeError("TARGET_MAILBOX_NOT_RECOGNIZED")
+        for directory, _, names in os.walk(str(root), followlinks=False):
+            if Path(directory).name in ("cur", "new") and names:
+                raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
+        storage = [entry for entry in manifest["entries"] if entry["type"] == "file"
+                   and entry["path"].startswith(relative + "/storage/")
+                   and re.fullmatch(r"m\.[0-9]+", Path(entry["path"]).name)]
+        if not storage:
+            continue
+        for entry in storage:
+            path = target_path(entry["path"])
+            if path.is_symlink() or not path.is_file() or sha256(path) != entry["sha256"]:
+                raise RuntimeError("PUBLISHED_FILE_CHECKSUM_MISMATCH")
+        marker = root / "mailbox_format.cpanel"
+        if marker.is_symlink() or (marker.exists() and (not marker.is_file() or marker.read_text().strip() != "mdbox")):
+            raise RuntimeError("TARGET_MAIL_FORMAT_CHANGED")
+        if not marker.exists():
+            markers.append(marker)
+    for marker in markers:
+        with open(str(marker), "x") as stream:
+            stream.write("mdbox")
+        os.chmod(str(marker), 0o640)
+    return {"mailbox_markers_created": len(markers)}
+
+
 def staged_manifest():
     value = json.loads((JOB / "manifest.json").read_text())
     current = json.loads((JOB / "status.json").read_text())
@@ -646,13 +1004,7 @@ def mailbox_plan(manifest):
         if shadow_path.is_symlink() or not shadow_path.is_file():
             raise RuntimeError("MAILBOX_SHADOW_MISSING")
         secrets_by_user = {line.split(":")[0]: line.split(":")[1] for line in shadow_path.read_text().splitlines() if ":" in line}
-        quotas = {}
-        quota_path = shadow_path.with_name("quota")
-        if quota_path.exists():
-            for line in quota_path.read_text().splitlines():
-                fields = line.split(":")
-                if len(fields) >= 2 and fields[1].isdigit():
-                    quotas[fields[0]] = int(fields[1])
+        quotas = mailbox_quotas(shadow_path.with_name("quota"))
         for line in (JOB / "staging" / entry["path"]).read_text().splitlines():
             fields = line.split(":")
             user = fields[0]
@@ -711,6 +1063,11 @@ def approve_mail_format(options):
     for entry in target_mail_entries:
         if entry["type"] == "directory":
             continue
+        if (target_format == "maildir" and entry["path"] == "mail/maildirsize"
+                and entry["type"] == "file" and entry["size"] <= 128):
+            with target_path(entry["path"]).open("rb") as quota:
+                if re.fullmatch(rb"[0-9]+S(?:,[0-9]+C)?\n0 0\n", quota.read(129)):
+                    continue
         if entry["type"] != "file" or not (entry["path"] == "mail/mailbox_format.cpanel" or re.fullmatch(r"mail/(?:\.(?:Drafts|Junk|Sent|Trash)/)?dovecot[.-][A-Za-z0-9_.-]+", entry["path"])):
             raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
     expected = next(e for e in manifest["entries"] if e["path"] == "mail/mailbox_format.cpanel")
@@ -741,19 +1098,48 @@ def approve_mail_format(options):
         output.flush()
         os.fsync(output.fileno())
     os.chmod(str(temporary), expected["mode"])
-    if sha256(target) != options["expected_target_sha256"]:
-        raise RuntimeError("TARGET_MAIL_FORMAT_CHANGED")
-    os.replace(str(temporary), str(target))
+    try:
+        if cpanel_api("Email", "list_pops", ("no_validate=1", "skip_main=1")) != []:
+            raise RuntimeError("TARGET_ALREADY_HAS_MAILBOXES")
+        if any(entry["type"] != "directory" and entry["path"] not in (
+                "mail/mailbox_format.cpanel", str(temporary.relative_to(HOME)))
+               for entry in snapshot(["mail"], hashes=False)):
+            raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
+        if target.is_symlink() or sha256(target) != options["expected_target_sha256"]:
+            raise RuntimeError("TARGET_MAIL_FORMAT_CHANGED")
+        os.replace(str(temporary), str(target))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
     return {"status": "PASS", "source_format": source_format, "target_format": source_format,
             "original_metadata_backed_up": True}
 
 
-def publication_plan():
+def published_log_matches(path, entry):
+    if entry["path"] != "public_html/error_log" or entry["type"] != "file" or path.is_symlink() or not path.is_file():
+        return False
+    if stat.S_IMODE(path.stat().st_mode) != entry["mode"] or path.stat().st_size <= entry["size"]:
+        return False
+    digest = hashlib.sha256()
+    remaining = entry["size"]
+    with open(str(path), "rb") as stream:
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                return False
+            digest.update(chunk)
+            remaining -= len(chunk)
+    return digest.hexdigest() == entry["sha256"]
+
+
+def publication_plan(recovery_dirs=(), full_conflicts=False, preserved=()):
     manifest = staged_manifest()
     boxes = mailbox_plan(manifest)
     conflicts, additions, identical, adapted = [], 0, 0, 0
     for entry in manifest["entries"]:
         path = target_path(entry["path"])
+        if entry["path"] in preserved:
+            continue
         if native_mail_metadata(entry["path"], boxes):
             adapted += 1
             continue
@@ -763,58 +1149,211 @@ def publication_plan():
         attr = path.lstat()
         matches = False
         if entry["type"] == "directory":
-            matches = stat.S_ISDIR(attr.st_mode) and stat.S_IMODE(attr.st_mode) == entry["mode"]
+            matches = stat.S_ISDIR(attr.st_mode) and (stat.S_IMODE(attr.st_mode) == entry["mode"] or entry["path"] in recovery_dirs)
         elif entry["type"] == "file":
-            matches = stat.S_ISREG(attr.st_mode) and attr.st_size == entry["size"] and stat.S_IMODE(attr.st_mode) == entry["mode"] and sha256(path) == entry["sha256"]
+            matches = (stat.S_ISREG(attr.st_mode) and attr.st_size == entry["size"] and stat.S_IMODE(attr.st_mode) == entry["mode"] and sha256(path) == entry["sha256"]) or published_log_matches(path, entry)
         elif entry["type"] == "symlink":
             matches = stat.S_ISLNK(attr.st_mode) and os.readlink(str(path)) == entry["link"]
         if matches:
             identical += 1
         else:
             conflicts.append(entry["path"])
-    return {"additions": additions, "identical": identical, "conflict_count": len(conflicts), "conflicts": conflicts[:100],
+    return {"additions": additions, "identical": identical, "conflict_count": len(conflicts), "conflicts": conflicts if full_conflicts else conflicts[:100],
             "native_mail_metadata_entries": adapted, "mailboxes": [{"email": box["email"], "exists": box["exists"]} for box in boxes]}
 
 
-def publish():
-    plan = publication_plan()
-    if plan["conflict_count"]:
-        return state("publication_blocked", **plan)
+def is_mailbox_index(relative):
+    parts = Path(relative).parts
+    return ((len(parts) == 4 or (len(parts) == 5 and parts[3].startswith(".")))
+            and parts[-1] in {"dovecot.mailbox.log", "dovecot-uidvalidity", "dovecot-uidlist",
+                              "dovecot.list.index.log", "dovecot.index.log", "subscriptions"})
+
+
+def back_up_empty_mailbox_metadata(plan):
+    boxes = mailbox_plan(staged_manifest())
+    roots = {"mail/" + box["domain"] + "/" + box["user"] for box in boxes if box["exists"]}
+    if plan["conflict_count"] != len(plan["conflicts"]):
+        return []
+    quota_paths = []
+    indexes = []
+    for relative in plan["conflicts"]:
+        path = Path(relative)
+        root = str(Path(*path.parts[:3]))
+        if root not in roots:
+            return []
+        if len(path.parts) == 4 and path.name == "maildirsize":
+            target = target_path(relative)
+            if target.is_symlink() or not target.is_file() or target.stat().st_size > 128:
+                return []
+            if not re.fullmatch(rb"[0-9]+S(?:,[0-9]+C)?\n0 0\n", target.read_bytes()):
+                return []
+            quota_paths.append(relative)
+        elif is_mailbox_index(relative):
+            indexes.append(relative)
+        else:
+            return []
+    if mail_status()["messages"]:
+        raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
+    for root in roots:
+        for directory, _, names in os.walk(str(target_path(root)), followlinks=False):
+            for name in names:
+                if (Path(directory).name in ("cur", "new")
+                        or (Path(directory).name == "storage" and name.startswith("m."))):
+                    raise RuntimeError("TARGET_MAIL_DATA_ALREADY_EXISTS")
+    for relative in indexes:
+        path = target_path(relative)
+        saved = JOB / "recovered-empty-mailbox-metadata" / relative
+        saved.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if path.is_symlink() or not path.is_file() or saved.exists() or saved.is_symlink():
+            raise RuntimeError("NEW_TARGET_FILE_REQUIRES_REVIEW")
+        os.rename(str(path), str(saved))
+    return quota_paths
+
+
+def private_recovery_directories(manifest):
+    inventory = {entry["path"]: entry for entry in manifest["entries"]}
+    current = snapshot(manifest["folders"], hashes=False)
+    folders = {}
+    for entry in current:
+        relative = entry["path"]
+        expected = inventory.get(relative)
+        if ((relative.startswith("public_html/") or relative in ("mail/mailboxes", "mail/storage"))
+                and entry["type"] == "directory" and entry["mode"] == 0o700
+                and expected and expected["type"] == "directory" and expected["mode"] != 0o700
+                and target_path(relative).lstat().st_uid == os.getuid()):
+            folders[relative] = (target_path(relative), expected)
+    for entry in current:
+        if entry["path"] not in inventory:
+            for parent in Path(entry["path"]).parents:
+                folders.pop(str(parent), None)
+    return folders
+
+
+def publish(align_mail=False):
+    recovered = False
+    recovery_dirs = {}
+    preserved = []
+    if align_mail:
+        check_stop()
+        previous = json.loads((JOB / "status.json").read_text())
+        needs_staging_check = previous.get("stage") == "blocked" and previous.get("error") in (
+            "TARGET_MAIL_DATA_ALREADY_EXISTS", "ARCHIVE_NOT_STAGED_AND_VERIFIED", "TARGET_MAILBOX_QUOTA_LIMIT")
+        recovered = ((previous.get("stage") == "blocked" and previous.get("error") in (
+                         "NEW_TARGET_FILE_REQUIRES_REVIEW", "CPANEL_ADD_POP_FAILED"))
+                     or bool(previous.get("partial_publication"))
+                     or (previous.get("stage") == "publication_blocked" and (JOB / "mail-format-approval.json").is_file()))
+        if recovered:
+            verify_staging()
+            manifest = staged_manifest()
+            recovery_dirs = private_recovery_directories(manifest)
+            databases = {"etc/{}/{}.rcube.db".format(box["domain"], box["user"]) for box in mailbox_plan(manifest) if box["exists"]}
+            for entry in manifest["entries"]:
+                if entry["path"] not in databases or entry["type"] != "file":
+                    continue
+                path = target_path(entry["path"])
+                if path.is_file() and not path.is_symlink() and sha256(path) != entry["sha256"]:
+                    preserved.append(entry["path"])
+        elif needs_staging_check:
+            verify_staging()
+        else:
+            staged_manifest()
+            state("staged_verified")
     manifest = staged_manifest()
     boxes = mailbox_plan(manifest)
+    quota_receipt = JOB / "mail-quota-adjustments.json"
+    quota_adjustments = json.loads(quota_receipt.read_text()) if quota_receipt.is_file() else {}
+
+    def preserve_adjusted_quota(box):
+        quota = target_path("etc/{}/quota".format(box["domain"]))
+        expected = quota_adjustments[box["email"]]["target_quota_mib"] * MIB
+        if mailbox_quotas(quota).get(box["user"]) != expected:
+            raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
+        preserved.append("mail/{}/{}/maildirsize".format(box["domain"], box["user"]))
+
+    for box in boxes:
+        if box["exists"] and box["email"] in quota_adjustments:
+            preserve_adjusted_quota(box)
+    plan = publication_plan(recovery_dirs, full_conflicts=recovered, preserved=preserved)
+    if recovered and plan["conflict_count"]:
+        preserved.extend(back_up_empty_mailbox_metadata(plan))
+        plan = publication_plan(recovery_dirs, preserved=preserved)
+    format_conflict = plan["conflict_count"] == 1 and plan["conflicts"] == ["mail/mailbox_format.cpanel"]
+    if plan["conflict_count"] and not format_conflict:
+        plan["conflicts"] = plan["conflicts"][:100]
+        return state("publication_blocked", partial_publication=recovered, **plan)
+    new_boxes = [box for box in boxes if not box["exists"]]
+    if any(box["quota_bytes"] is None for box in new_boxes):
+        raise RuntimeError("SOURCE_MAILBOX_QUOTA_NOT_VERIFIED")
+    source_adjustments = manifest.get("mail_quota_adjustments", {})
+    max_mib = maximum_mailbox_quota_mib() if new_boxes else None
+    selected_quotas = {}
+    for box in new_boxes:
+        requested_mib = (box["quota_bytes"] + MIB - 1) // MIB
+        proof = source_adjustments.get(box["email"])
+        if max_mib is None and proof:
+            raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
+        if max_mib is not None and (requested_mib == 0 or requested_mib > max_mib):
+            if not proof or proof["source_quota_bytes"] != box["quota_bytes"]:
+                raise RuntimeError("TARGET_MAILBOX_QUOTA_LIMIT")
+            if proof["used_bytes"] >= max_mib * MIB:
+                raise RuntimeError("TARGET_MAILBOX_DATA_EXCEEDS_QUOTA")
+            selected_quotas[box["email"]] = max_mib
+        else:
+            selected_quotas[box["email"]] = requested_mib
     require_capacity(sum(e["size"] for e in manifest["entries"] if e["type"] == "file") + len(manifest["entries"]) * 4096 + 64 * 1024 * 1024,
                      len(manifest["entries"]) + 30)
+    if format_conflict:
+        check_stop()
+        target = target_path("mail/mailbox_format.cpanel")
+        if target.is_symlink() or not target.is_file():
+            raise RuntimeError("UNEXPECTED_MAIL_FORMAT_CHANGE")
+        approve_mail_format({"expected_target_sha256": sha256(target)})
+        plan = publication_plan(recovery_dirs, preserved=preserved)
+        if plan["conflict_count"]:
+            return state("publication_blocked", partial_publication=recovered, **plan)
     # Retain the exact pre-creation paths: only fresh cPanel-generated files can be relocated.
     before = {e["path"] for e in snapshot(manifest["folders"], hashes=False)}
     for box in boxes:
         if box["exists"]:
             continue
-        if box["quota_bytes"] is None:
-            raise RuntimeError("SOURCE_MAILBOX_QUOTA_NOT_VERIFIED")
+        check_stop()
+        quota_mib = selected_quotas[box["email"]]
+        adjusted = quota_mib * MIB < box["quota_bytes"] or (box["quota_bytes"] == 0 and quota_mib > 0)
+        if adjusted:
+            quota_adjustments[box["email"]] = dict(source_adjustments[box["email"]], target_quota_mib=quota_mib)
+            atomic_json(quota_receipt, quota_adjustments)
         hash_file = JOB / "mailbox-hash-input"
         with open(str(hash_file), "x") as stream:
             stream.write(box["password_hash"])
         try:
             cpanel_api("Email", "add_pop", ("email=" + box["user"], "domain=" + box["domain"],
-                       "password_hash=@" + str(hash_file), "quota=" + str((box["quota_bytes"] + 1048575) // 1048576),
+                       "password_hash=@" + str(hash_file), "quota=" + str(quota_mib),
                        "send_welcome_email=0", "skip_update_db=0"))
         finally:
             hash_file.unlink()
+        if adjusted:
+            preserve_adjusted_quota(box)
     generated_fingerprints = {}
     for entry in snapshot(manifest["folders"], hashes=False):
         if entry["path"] not in before and entry["type"] == "file":
             path = target_path(entry["path"])
             # Only initialized metadata inside a mailbox this job has just created can be relocated.
-            if any(not box["exists"] and entry["path"].startswith("mail/" + box["domain"] + "/" + box["user"] + "/") for box in boxes):
+            if (is_mailbox_index(entry["path"]) or entry["path"].endswith("/maildirsize")) and any(
+                    entry["path"].startswith("mail/" + box["domain"] + "/" + box["user"] + "/") for box in new_boxes):
                 generated_fingerprints[entry["path"]] = (path.stat().st_size, path.stat().st_mtime_ns, sha256(path))
     generated = JOB / "generated-mail-metadata"
-    new_dirs, files_done, copied = [], 0, 0
-    state("publishing", files_done=0, bytes_done=0)
-    for entry in manifest["entries"]:
+    new_dirs, files_done, copied = list(recovery_dirs.values()), 0, 0
+    entries = sorted(manifest["entries"], key=lambda item: not item["path"].startswith("mail/") and item["path"] != "mail")
+    state("publishing", entries_done=0, total_entries=len(entries))
+    for index, entry in enumerate(entries):
         check_stop()
+        if index and index % 100 == 0:
+            state("publishing", entries_done=index, total_entries=len(entries), files_done=files_done, bytes_done=copied)
         relative = entry["path"]
         path = target_path(relative)
         staged = JOB / "staging" / relative
+        if relative in preserved:
+            continue
         if native_mail_metadata(relative, boxes):
             continue
         if entry["type"] == "directory":
@@ -828,6 +1367,8 @@ def publish():
             if relative in before:
                 # Recheck the complete conflict plan before publication; no existing file is overwritten.
                 if entry["type"] == "file" and path.is_file() and not path.is_symlink() and sha256(path) == entry["sha256"]:
+                    continue
+                if published_log_matches(path, entry):
                     continue
                 if entry["type"] == "symlink" and path.is_symlink() and os.readlink(str(path)) == entry["link"]:
                     continue
@@ -857,8 +1398,6 @@ def publish():
             temporary.unlink()
             copied += entry["size"]
             files_done += 1
-        if files_done % 100 == 0:
-            state("publishing", files_done=files_done, bytes_done=copied)
     for path, entry in sorted(new_dirs, key=lambda item: len(item[0].parts), reverse=True):
         os.chmod(str(path), entry["mode"])
         os.utime(str(path), ns=(entry["mtime_ns"], entry["mtime_ns"]))
@@ -872,7 +1411,12 @@ def publish():
         if len(record) != 7 or record[2] != str(os.getuid()) or record[3] != str(os.getgid()) or record[5] != str(HOME / "mail" / box["domain"] / box["user"]):
             raise RuntimeError("TARGET_MAILBOX_IDENTITY_NOT_NATIVE")
     messages, message_bytes, verified, storage_files, storage_bytes = 0, 0, 0, 0, 0
-    for entry in manifest["entries"]:
+    state("verifying_publication", entries_done=0, total_entries=len(entries))
+    for index, entry in enumerate(manifest["entries"]):
+        if index and index % 100 == 0:
+            state("verifying_publication", entries_done=index, total_entries=len(entries))
+        if entry["path"] in preserved:
+            continue
         if entry["type"] == "symlink" and not native_mail_metadata(entry["path"], boxes):
             path = target_path(entry["path"])
             if not path.is_symlink() or os.readlink(str(path)) != entry["link"]:
@@ -880,7 +1424,7 @@ def publish():
         if entry["type"] != "file" or native_mail_metadata(entry["path"], boxes):
             continue
         path = target_path(entry["path"])
-        if path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"] or sha256(path) != entry["sha256"]:
+        if not published_log_matches(path, entry) and (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"] or sha256(path) != entry["sha256"]):
             raise RuntimeError("PUBLISHED_FILE_CHECKSUM_MISMATCH")
         if stat.S_IMODE(path.stat().st_mode) != entry["mode"]:
             raise RuntimeError("PUBLISHED_FILE_PERMISSION_MISMATCH")
@@ -892,7 +1436,7 @@ def publish():
         if parts[0] == "mail" and len(parts) >= 3 and parts[-2] == "storage" and re.fullmatch(r"m\.[0-9]+", parts[-1]):
             storage_files += 1
             storage_bytes += entry["size"]
-    return state("complete", files_verified=verified, message_files_verified=messages,
+    return state("complete", files_verified=verified, preserved_target_paths=preserved, mail_quota_adjustments=quota_adjustments, message_files_verified=messages,
                  message_bytes_verified=message_bytes, mailboxes_recognized=len(boxes),
                  mdbox_storage_files_verified=storage_files, mdbox_storage_bytes_verified=storage_bytes,
                  native_metadata_preserved=True, mailbox_login="NOT_VERIFIED", delivery="NOT_VERIFIED")
@@ -905,9 +1449,11 @@ def main():
     if os.getuid() == 0 or not re.fullmatch(r"[a-f0-9]{24}", identifier):
         raise RuntimeError("INVALID_JOB_IDENTITY")
     JOB = HOME / ".cpanel-migration" / identifier
-    options = json.load(sys.stdin) if action in ("prepare", "import-key", "preflight", "configure-drive", "capacity", "approve-mail-format", "files", "index-backup") else {}
+    options = json.load(sys.stdin) if action in ("prepare", "import-key", "preflight", "source-mail-quota-check", "configure-drive", "capacity", "approve-mail-format", "files", "index-backup", "reset-archive-retry", "clean-target-copies") else {}
     if action == "preflight":
         result = preflight(options)
+    elif action == "source-mail-quota-check":
+        result = source_mail_quota_adjustments(snapshot(["etc", "mail"], hashes=False), options)
     elif action == "capacity":
         require_capacity(options["bytes"], options["inodes"])
         result = {"status": "PASS"}
@@ -923,7 +1469,7 @@ def main():
             except BlockingIOError:
                 print(json.dumps({"stage": "busy"}))
                 return
-        if action in ("receive", "publish"):
+        if action in ("receive", "publish", "publish-with-mail-format", "approve-mail-format", "enable-mdbox-mailboxes"):
             account_lock = open(str(HOME / ".cpanel-migration" / "publication.lock"), "a")
             try:
                 fcntl.flock(account_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -937,16 +1483,20 @@ def main():
         elif action == "install-rclone": result = install_rclone()
         elif action == "configure-drive": result = configure_drive(options)
         elif action == "send": result = send_archive()
+        elif action == "reset-archive-retry": result = reset_archive_retry(options)
         elif action == "receive":
             state("waiting_for_source")
             result = receive_archive()
         elif action == "publication-plan": result = publication_plan()
         elif action == "mail-status": result = mail_status()
+        elif action == "enable-mdbox-mailboxes": result = enable_mdbox_mailboxes()
         elif action == "files": result = file_list(options)
         elif action == "drive-config": result = drive_config()
+        elif action == "clean-target-copies": result = clean_target_copies(options)
         elif action == "index-backup": result = index_existing_backup(options)
         elif action == "approve-mail-format": result = approve_mail_format(options)
         elif action == "publish": result = publish()
+        elif action == "publish-with-mail-format": result = publish(align_mail=True)
         elif action == "stop":
             (JOB / "stop.requested").touch(mode=0o600, exist_ok=True)
             result = {"stage": "stop_requested"}
@@ -967,8 +1517,9 @@ if __name__ == "__main__":
         main()
     except Exception as error:
         code = str(error) if isinstance(error, RuntimeError) else type(error).__name__
-        read_only = len(sys.argv) > 1 and sys.argv[1] in ("status", "files", "drive-config", "publication-plan", "preflight", "capacity", "mail-status")
-        if not read_only and JOB is not None and JOB.is_dir() and not JOB.is_symlink():
-            state("blocked", error=code)
-        print(json.dumps({"stage": "blocked", "error": code}))
+        details = {"capacity": error.capacity} if isinstance(error, CapacityError) else {}
+        preserve_status = len(sys.argv) > 1 and sys.argv[1] in ("status", "files", "drive-config", "publication-plan", "preflight", "source-mail-quota-check", "capacity", "mail-status", "enable-mdbox-mailboxes", "reset-archive-retry", "clean-target-copies")
+        if not preserve_status and JOB is not None and JOB.is_dir() and not JOB.is_symlink():
+            state("blocked", error=code, **details)
+        print(json.dumps(dict(details, stage="blocked", error=code)))
         sys.exit(1)

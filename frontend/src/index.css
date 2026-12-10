@@ -1,0 +1,29 @@
+@layer ui-sdk, theme, base, components, utilities;
+@import "tailwindcss/theme.css" layer(theme);
+@import "tailwindcss/utilities.css" layer(utilities);
+@import "tw-animate-css";
+
+@theme inline {
+  --color-background: #fff;
+  --color-foreground: #142541;
+  --color-card: var(--color-background);
+  --color-card-foreground: var(--color-foreground);
+  --color-popover: var(--color-background);
+  --color-popover-foreground: var(--color-foreground);
+  --color-primary: #1557cc;
+  --color-primary-foreground: #fff;
+  --color-secondary: #edf2f6;
+  --color-secondary-foreground: #345269;
+  --color-muted: #edf2f6;
+  --color-muted-foreground: #52637b;
+  --color-accent: #e4efff;
+  --color-accent-foreground: #15489c;
+  --color-destructive: #ad2035;
+  --color-border: #d4dfeb;
+  --color-input: #bac7d2;
+  --color-ring: #1557cc;
+}
+
+:root {
+  --radius: 0.5rem;
+}
