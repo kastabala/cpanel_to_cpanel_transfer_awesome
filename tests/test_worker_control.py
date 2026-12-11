@@ -2,6 +2,7 @@ import unittest
 import ast
 import io
 import json
+import os
 import shlex
 import tarfile
 from pathlib import Path
@@ -172,6 +173,36 @@ class WorkerControlTests(unittest.TestCase):
             self.assertEqual(drive_worker.archive()["stage"], "archive_ready")
         self.assertEqual(attempt.call_count, 2)
         state.assert_called_once_with("retrying_archive", attempt=2, attempts=3)
+
+    def test_directory_timestamp_does_not_hide_or_mimic_a_file_change(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "public_html"
+            root.mkdir()
+            content = root / "index.html"
+            content.write_text("original")
+            with patch.object(drive_worker, "HOME", home), patch.object(drive_worker, "JOB", home / "job"):
+                entries = drive_worker.archive_snapshot(["public_html"])
+                changed_at = root.stat().st_mtime_ns + 2_000_000_000
+                os.utime(root, ns=(changed_at, changed_at))
+                payload = io.BytesIO()
+                drive_worker.write_tar(payload, entries, b"{}", False)
+                payload.seek(0)
+                with tarfile.open(fileobj=payload, mode="r:") as archive:
+                    member = archive.getmember("public_html")
+                    self.assertTrue(member.isdir())
+                    self.assertEqual(member.mtime, entries[0]["mtime"])
+                    self.assertEqual(member.mode, entries[0]["mode"])
+                after = drive_worker.archive_snapshot(["public_html"], hashes=False)
+                self.assertEqual(drive_worker.metadata(entries), drive_worker.metadata(after))
+                (root / "new-file").write_text("new")
+                self.assertNotEqual(drive_worker.metadata(entries), drive_worker.metadata(drive_worker.archive_snapshot(["public_html"], hashes=False)))
+                content.write_text("different content")
+                with self.assertRaisesRegex(RuntimeError, "SOURCE_CHANGED_DURING_ARCHIVE"):
+                    drive_worker.write_tar(io.BytesIO(), entries, b"{}", False)
+                root.chmod(entries[0]["mode"] ^ 0o100)
+                with self.assertRaisesRegex(RuntimeError, "SOURCE_CHANGED_DURING_ARCHIVE"):
+                    drive_worker.write_tar(io.BytesIO(), entries, b"{}", False)
 
     def test_archive_does_not_publish_after_persistent_source_changes(self):
         with patch.object(drive_worker, "archive_once", side_effect=RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")) as attempt, \

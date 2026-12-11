@@ -1,6 +1,5 @@
 import asyncio
 import base64
-import copy
 import ipaddress
 import json
 import os
@@ -16,10 +15,11 @@ import datetime
 
 import paramiko
 import httpx
-from . import connection_store, jobs
+from . import connection_store, drive_control, jobs
 from .drive_worker import archive_retry_allowed
 from .drive_control import connection as google_connection
 from .drive_control import router as drive_router
+from .drive_control import validate_drive
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
@@ -238,51 +238,39 @@ def new_record(body):
                                         label(body.target.username), label(body.target.host), identifier))}
 
 
-async def validate_drive(candidate):
-    candidate = copy.deepcopy(candidate)
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            refresh = await client.post("https://oauth2.googleapis.com/token", data={
-                "client_id": candidate["client_id"], "client_secret": candidate["client_secret"],
-                "refresh_token": candidate["token"]["refresh_token"], "grant_type": "refresh_token"})
-            refresh.raise_for_status()
-            candidate["token"].update(refresh.json())
-            candidate["token_at"] = time.time()
-            response = await client.get("https://www.googleapis.com/drive/v3/files/" + candidate["folder"]["id"],
-                params={"fields": "id,parents,trashed"}, headers={"Authorization": "Bearer " + candidate["token"]["access_token"]})
-            response.raise_for_status()
-            folder = response.json()
-            if folder.get("trashed") or "1qIImgYWSkeT6bzDp67GrUXGS6O2K3Xu0" not in folder.get("parents", []):
-                raise HTTPException(409, "Yedekleme klasörü onaylanan konumda değil.")
-    except (httpx.HTTPError, KeyError, ValueError, TypeError):
-        raise HTTPException(409, "Yedekleme bağlantısı yenilenemedi. Teknik ayarlardan tekrar bağlayın.")
-    return candidate
-
-
 async def ensure_drive(body):
-    if google_connection.get("token") and google_connection.get("folder"):
-        try:
-            validated = await validate_drive(google_connection)
-        except HTTPException:
-            google_connection.clear()
-        else:
-            google_connection.update(validated)
-            return validated
-    for previous in saved_jobs():
-        for side in ("target", "source"):
-            endpoint = getattr(body, side)
-            if (previous[side + "_host"] != endpoint.host or previous.get(side + "_username") != endpoint.username
-                    or previous.get(side + "_port", 22) != endpoint.port):
-                continue
+    async with drive_control.lock:
+        if drive_control.authorization_pending():
+            raise HTTPException(409, "Google bağlantı onayı bekleniyor. Teknik ayarlardan bağlantıyı tamamlayın.")
+        candidate = google_connection if google_connection.get("token") else drive_control.saved_connection()
+        if candidate and candidate.get("token") and candidate.get("folder"):
             try:
-                restored = await asyncio.to_thread(jobs.restore_drive, endpoint, previous["id"])
-                validated = await validate_drive(restored)
-            except Exception:
-                continue
-            google_connection.clear()
-            google_connection.update(validated)
-            return validated
-    raise HTTPException(409, "Yedekleme bağlantısı hazır değil. Teknik ayarlardan bağlantıyı tamamlayın.")
+                validated = await validate_drive(candidate)
+            except HTTPException:
+                google_connection.clear()
+            else:
+                drive_control.save_connection(validated)
+                google_connection.clear()
+                google_connection.update(validated)
+                return validated
+        for previous in saved_jobs():
+            for side in ("target", "source"):
+                endpoint = getattr(body, side)
+                if (previous[side + "_host"] != endpoint.host or previous.get(side + "_username") != endpoint.username
+                        or previous.get(side + "_port", 22) != endpoint.port):
+                    continue
+                try:
+                    restored = await asyncio.to_thread(jobs.restore_drive, endpoint, previous["id"])
+                    if not restored.get("folder"):
+                        continue
+                    validated = await validate_drive(restored)
+                except Exception:
+                    continue
+                drive_control.save_connection(validated)
+                google_connection.clear()
+                google_connection.update(validated)
+                return validated
+        raise HTTPException(409, "Yedekleme bağlantısı hazır değil. Teknik ayarlardan bağlantıyı tamamlayın.")
 
 
 async def trash_transfer_backup(record):
@@ -295,9 +283,12 @@ async def trash_transfer_backup(record):
             or not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,240}", name)
             or not name.endswith("_" + record["id"])):
         raise HTTPException(409, "Drive yedeği bu aktarımla güvenli biçimde eşleştirilemedi.")
-    drive = await validate_drive(google_connection)
-    if drive["folder"]["id"] != parent:
-        raise HTTPException(409, "Bu aktarımın Drive klasörüne teknik ayarlardan bağlanın.")
+    async with drive_control.lock:
+        candidate = google_connection if google_connection.get("token") else drive_control.saved_connection()
+        drive = await validate_drive(candidate or {})
+        if drive.get("folder", {}).get("id") != parent:
+            raise HTTPException(409, "Bu aktarımın Drive klasörüne teknik ayarlardan bağlanın.")
+        drive_control.save_connection(drive)
     headers = {"Authorization": "Bearer " + drive["token"]["access_token"]}
     url = "https://www.googleapis.com/drive/v3/files"
     try:
@@ -426,8 +417,9 @@ async def monitor_transfer(identifier, body):
                     return
                 if any(item.get("stage") in ("blocked", "publication_blocked") for item in (source, target)):
                     await stop_blocked_peer(identifier, body, value)
-                    remember_resume_connection(identifier, body)
-                    return
+                    if load_job(identifier, body)["stage"] in ("blocked", "stopped", "complete", "verification_required"):
+                        remember_resume_connection(identifier, body)
+                        return
             except HTTPException as error:
                 record = load_job(identifier, body)
                 record["connection_error"] = error.detail
@@ -664,10 +656,12 @@ async def migration_status(identifier: str, body: Connections):
             failure = next((item["error"] for item in (target, source)
                             if item.get("error") and item["error"] != "STOP_REQUESTED"), None)
             stopped = any(item.get("error") == "STOP_REQUESTED" for item in (source, target))
-            job["stage"] = "stopped" if stopped and not failure and not can_resume_publication(target) else "blocked"
-            if job["stage"] == "stopped":
-                job.pop("last_error", None)
+            if stopped and not failure and not can_resume_publication(target):
+                if all(item.get("worker_running") is False for item in (source, target)):
+                    job["stage"] = "stopped"
+                    job.pop("last_error", None)
             else:
+                job["stage"] = "blocked"
                 if failure:
                     failed_side = "Hedef" if target.get("error") == failure else "Kaynak"
                     details = (target if failed_side == "Hedef" else source).get("capacity")
@@ -877,7 +871,9 @@ async def reconnect(identifier: str, body: Connections | None = None):
             await start_workers(identifier, body, recover=True)
             value = await migration_status(identifier, body)
     if any(value[side].get("stage") in ("blocked", "publication_blocked") for side in ("source", "target")):
-        if await stop_blocked_peer(identifier, body, value):
+        if load_job(identifier, body)["stage"] in ("starting", "running", "start_interrupted", "files_complete"):
+            begin_monitor(identifier, body)
+        elif await stop_blocked_peer(identifier, body, value):
             ACTIVE.pop(identifier, None)
         else:
             ACTIVE[identifier] = body

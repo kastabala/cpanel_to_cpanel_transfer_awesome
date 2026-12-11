@@ -8,3 +8,8 @@
 - Dosyalar hosting sunucuları ve yetkili Drive klasörü arasında aktarılır. Panel yalnızca işlemi yönetir. Yalnızca `public_html`, `etc` ve `mail` kapsam içindedir.
 - Aktarım şifrelerini yalnızca yerel şifreli bağlantı deposunda tutun. Anahtar ayrı Docker birimindedir. Şifreleri API yanıtlarına, iş kayıtlarına veya günlüklere eklemeyin. Arşiv bütünlüğü, hedef kapasitesi ve çakışma kontrollerini koruyun. Gerçek aktarım için operatör onayı alın.
 - Doğrulama komutları README içindedir.
+
+## Compound Engineering becerileri
+
+- Bir Compound Engineering becerisi başka bir beceriyi çağırdığında ve oturumda ayrı bir beceri çağırma aracı bulunmadığında, hedef becerinin katalogda listelenen `SKILL.md` dosyasını ve gerekli referanslarını okuyun. Hedef akışı aynı oturumda, iletilen mod, dosya yolu ve düzenleme yetkisiyle tamamlayın. Alt ajanları hedef becerinin kendi yönergeleri uyarınca kullanın.
+- `ce-plan` zorunlu belge incelemesinde `ce-doc-review` akışına `mode:non-interactive` ve planın tam yolunu iletin. `ce-plan` akışına dönmeden önce `ce-doc-review` sonucunu okuyun. `skill_unreachable` durumunu ancak hedef beceri yüklenemiyor veya akışı başlatılamıyorsa kaydedin. Akış başladıktan sonra oluşan hataları inceleme hatası olarak bildirin.

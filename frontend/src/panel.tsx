@@ -1,6 +1,7 @@
 import { createRoot } from "react-dom/client"
 import { ArrowRightLeft, Settings } from "lucide-react"
 import { buttonVariants } from "@/components/ui/button"
+import { Toaster } from "@/components/ui/toast"
 import { SettingsPage } from "./settings"
 import { TransfersPage } from "./transfers/page"
 import "./index.css"
@@ -25,5 +26,6 @@ createRoot(document.getElementById("panel")!).render(
     <main className="panel-width flex min-w-0 flex-col gap-6 py-6 sm:py-8">
       {settings ? <SettingsPage /> : <TransfersPage />}
     </main>
+    <Toaster />
   </>,
 )

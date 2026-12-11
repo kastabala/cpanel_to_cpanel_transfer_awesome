@@ -107,3 +107,15 @@ export const repeatFeedback = {
   "resume-publication": "Hazır yedekten hedefe yerleştirme sürüyor.",
   retry: "Mevcut aktarım yeniden başlatıldı.",
 }
+
+export const pendingLabels = {
+  start: "Kontrol ediliyor…",
+  retry: "Yeniden deneniyor…",
+  reconnect: "İzleme bağlanıyor…",
+  "resume-publication": "Hedef kontrol ediliyor…",
+  stop: "Durdurma isteği gönderiliyor…",
+  status: "Durum alınıyor…",
+  cleanup: "Geçici kopyalar temizleniyor…",
+}
+
+export type RowAction = Exclude<keyof typeof pendingLabels, "start">

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from app import main
+from app import drive_control
 from app import drive_worker
 
 
@@ -31,6 +32,21 @@ class TransferHistoryTests(unittest.TestCase):
     def body(self, user="customer1"):
         return {"source": {"host": "source.example.com", "username": user, "password": "source-secret"},
                 "target": {"host": "target.example.com", "username": user, "password": "target-secret"}}
+
+    def test_stop_waits_until_both_workers_are_idle(self):
+        identifier, body = self.record("running")
+        source = {"stage": "blocked", "error": "STOP_REQUESTED", "worker_running": False}
+        target = {"stage": "waiting_for_source", "worker_running": True}
+
+        def status(endpoint, _identifier):
+            return source if endpoint == body.source else target
+
+        with patch.object(main.jobs, "status", side_effect=status):
+            asyncio.run(main.migration_status(identifier, body))
+            self.assertEqual(main.load_job(identifier, body)["stage"], "running")
+            target.update(source)
+            asyncio.run(main.migration_status(identifier, body))
+            self.assertEqual(main.load_job(identifier, body)["stage"], "stopped")
 
     def test_history_keeps_all_transfers_and_account_identity(self):
         for number in range(12):
@@ -723,6 +739,45 @@ class TransferHistoryTests(unittest.TestCase):
             result = asyncio.run(main.ensure_drive(body))
             self.assertEqual(result, restored)
             self.assertEqual(main.google_connection, restored)
+
+    def test_drive_recovery_survives_restart_for_new_hosting_accounts(self):
+        identifier, previous = self.record("complete")
+        new_accounts = main.Connections.model_validate(self.body("other"))
+        restored = {"client_id": "client", "client_secret": "synthetic-client-secret",
+                    "token": {"refresh_token": "synthetic-refresh-token", "access_token": "temporary"},
+                    "folder": {"id": "good"}, "token_at": 123}
+
+        async def validate(candidate):
+            return {**candidate, "token": {**candidate["token"], "access_token": "renewed"}, "token_at": 456}
+
+        with patch.dict(os.environ, {"CREDENTIAL_KEY_DIR": self.directory.name}), \
+             patch.object(drive_control, "FOLDER_FILE", main.DATA / "drive-folder.json"), \
+             patch.dict(main.google_connection, {}, clear=True), \
+             patch.object(main.jobs, "restore_drive", return_value=restored) as recover, \
+             patch.object(main, "validate_drive", side_effect=validate), \
+             patch.object(drive_control, "validate_drive", side_effect=validate):
+            asyncio.run(main.ensure_drive(previous))
+            recover.assert_called_once_with(previous.target, identifier)
+            main.google_connection.clear()
+            recover.reset_mock()
+            result = asyncio.run(main.ensure_drive(new_accounts))
+            self.assertEqual(result["folder"], {"id": "good"})
+            self.assertEqual(result["token"]["access_token"], "renewed")
+            recover.assert_not_called()
+            encrypted = (main.DATA / "drive.connection").read_bytes()
+            self.assertNotIn(b"synthetic-client-secret", encrypted)
+            self.assertNotIn(b"synthetic-refresh-token", encrypted)
+            main.google_connection.clear()
+            status = self.client.get("/api/drive/status").json()
+            self.assertEqual(status, {"connected": True, "scope": "drive.file", "folder": {"id": "good"}})
+
+            main.google_connection.clear()
+            encrypted = (main.DATA / "drive.connection").read_bytes()
+            with patch.object(drive_control, "validate_drive", side_effect=main.HTTPException(409, "revoked")):
+                status = self.client.get("/api/drive/status").json()
+                self.assertFalse(status["connected"])
+                self.assertEqual(main.google_connection, {})
+                self.assertEqual((main.DATA / "drive.connection").read_bytes(), encrypted)
 
     def test_all_rejected_drive_candidates_leave_no_global_connection(self):
         identifier, body = self.record("complete")
