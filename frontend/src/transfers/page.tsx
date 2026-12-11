@@ -1,46 +1,67 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { ArrowRight } from "lucide-react"
-import { api, errorMessage } from "@/lib/api"
+import { api, ApiError, errorMessage } from "@/lib/api"
 import { clearPasswords, ConnectionFields, input, populateHosts, readConnections, sides, type Hosts } from "@/components/panel-fields"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
-import { canResumePublication, errorText, needsMonitor, repeatAction, repeatFeedback, type Transfer } from "./model"
+import { toast } from "@/components/ui/toast"
+import { canResumePublication, errorText, labels, needsMonitor, pendingLabels, repeatAction, repeatFeedback, type RowAction, type Transfer } from "./model"
 import { FilesDialog, TransferAlert, type RowDialog } from "./dialogs"
 import { History } from "./history"
 
 type Feedback = { text: string; error?: boolean }
+type RowFeedback = Feedback & { stage?: string; stopPending?: boolean }
+
+function unknownOutcome(error: unknown) {
+  return !(error instanceof ApiError) || error.status >= 500
+}
 
 export function TransfersPage() {
   const form = useRef<HTMLFormElement>(null)
   const polling = useRef<Promise<void>>(null)
   const starting = useRef(false)
-  const rowLocks = useRef(new Set<string>())
+  const rowLocks = useRef(new Map<string, RowAction>())
+  const previousStages = useRef<Map<string, string>>(null)
+  const offline = useRef(false)
   const [records, setRecords] = useState<Transfer[]>([])
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [status, setStatus] = useState("Geçmiş yükleniyor…")
-  const [feedback, setFeedback] = useState("")
   const [message, setMessage] = useState<Feedback>()
   const [retry, setRetry] = useState<Transfer>()
   const [busy, setBusy] = useState(false)
   const [passwordVersion, setPasswordVersion] = useState(0)
-  const [busyRecords, setBusyRecords] = useState<ReadonlySet<string>>(new Set())
+  const [busyRecords, setBusyRecords] = useState<ReadonlyMap<string, RowAction>>(new Map())
+  const [rowFeedback, setRowFeedback] = useState<Record<string, RowFeedback>>({})
   const [dialog, setDialog] = useState<RowDialog>()
 
   const refresh = useCallback(() => {
     if (polling.current) return polling.current
-    setRefreshing(true)
     const request = api<Transfer[]>("/api/jobs").then(jobs => {
+      if (offline.current) toast.info("Panel bağlantısı geri geldi.")
+      offline.current = false
+      for (const job of jobs) {
+        const previous = previousStages.current?.get(job.id)
+        if (!previousStages.current || previous === job.stage) continue
+        const description = [job.source_username, job.target_username].filter(Boolean).join(" → ")
+        if (job.stage === "complete") toast.success("Aktarım tamamlandı.", { description })
+        else if (job.stage === "stopped") toast.info("Aktarım durduruldu.", { description })
+        else if (["failed", "blocked", "verification_required"].includes(job.stage)) {
+          toast.warning(labels[job.stage], { description })
+        }
+      }
+      previousStages.current = new Map(jobs.map(job => [job.id, job.stage]))
       setRecords(jobs)
       const count = jobs.length ? jobs.length + " aktarım kayıtlı." : "Henüz aktarım yok."
       setStatus(count + " Otomatik güncelleniyor · Son güncelleme: " + new Date().toLocaleTimeString("tr-TR"))
     }).catch(error => {
+      if (!offline.current) toast.warning("Canlı durum alınamıyor.", { description: "Aktarım sunucuda devam ediyor olabilir." })
+      offline.current = true
       setStatus("Canlı bağlantı kesildi; tekrar deneniyor. Son görülen kayıtlar gösteriliyor. " + errorMessage(error))
     }).finally(() => {
       polling.current = null
       setLoading(false)
-      setRefreshing(false)
     })
     polling.current = request
     return request
@@ -52,8 +73,23 @@ export function TransfersPage() {
     }).catch(() => {})
     refresh()
     const timer = window.setInterval(refresh, 5000)
-    return () => window.clearInterval(timer)
+    function refreshWhenVisible() {
+      if (document.visibilityState === "visible") refresh()
+    }
+    document.addEventListener("visibilitychange", refreshWhenVisible)
+    window.addEventListener("online", refreshWhenVisible)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener("visibilitychange", refreshWhenVisible)
+      window.removeEventListener("online", refreshWhenVisible)
+    }
   }, [refresh])
+
+  async function refreshNow() {
+    setRefreshing(true)
+    try { await refresh() }
+    finally { setRefreshing(false) }
+  }
 
   function resetPasswords() {
     if (form.current) clearPasswords(form.current)
@@ -82,24 +118,32 @@ export function TransfersPage() {
     await refresh()
   }
 
-  async function runRowAction(record: Transfer, work: () => Promise<void>) {
+  async function runRowAction(record: Transfer, action: RowAction, work: () => Promise<string | void>) {
     if (rowLocks.current.has(record.id)) return
-    rowLocks.current.add(record.id)
-    setBusyRecords(new Set(rowLocks.current))
-    try { await work() }
-    catch (error) { setFeedback(errorText(errorMessage(error))) }
+    rowLocks.current.set(record.id, action)
+    setBusyRecords(new Map(rowLocks.current))
+    if (action !== "status") setRowFeedback(current => ({ ...current, [record.id]: { text: "" } }))
+    try {
+      const text = await work()
+      if (text) setRowFeedback(current => ({ ...current, [record.id]: { text, stage: record.stage, stopPending: action === "stop" } }))
+    } catch (error) {
+      const text = unknownOutcome(error)
+        ? "İsteğin sonucu alınamadı. Tekrar denemeden önce güncel durumu kontrol edin."
+        : errorText(errorMessage(error))
+      setRowFeedback(current => ({ ...current, [record.id]: { text, error: true, stage: record.stage } }))
+    }
     finally {
-      await refreshAfterChange()
+      if (action !== "status") await refreshAfterChange()
       rowLocks.current.delete(record.id)
-      setBusyRecords(new Set(rowLocks.current))
+      setBusyRecords(new Map(rowLocks.current))
     }
   }
 
   function repeat(record: Transfer) {
-    return runRowAction(record, async () => {
-      const action = repeatAction(record)
+    const action = repeatAction(record)
+    return runRowAction(record, action, async () => {
       await api(`/api/jobs/${record.id}/${action}`, "POST")
-      setFeedback(repeatFeedback[action])
+      return repeatFeedback[action]
     })
   }
 
@@ -114,15 +158,21 @@ export function TransfersPage() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
-    if (starting.current) return
+    if (starting.current || (retry && rowLocks.current.has(retry.id))) return
     starting.current = true
     setBusy(true)
+    if (retry) {
+      rowLocks.current.set(retry.id, repeatAction(retry))
+      setBusyRecords(new Map(rowLocks.current))
+      setRowFeedback(current => ({ ...current, [retry.id]: { text: "" } }))
+    }
     const node = event.currentTarget
     const body = readConnections(node, true)
     let requestSent = false
     try {
       if (retry) {
         const action = repeatAction(retry)
+        requestSent = true
         await api(`/api/jobs/${retry.id}/${action}`, "POST", body)
         setMessage({ text: repeatFeedback[action] })
       } else {
@@ -138,11 +188,15 @@ export function TransfersPage() {
       await refreshAfterChange()
     } catch (error) {
       const detail = errorText(errorMessage(error))
-      setMessage({ error: true, text: retry?.stage === "start_interrupted" ? detail
-        : requestSent ? "Başlatma sonucu: " + detail + " Yeniden başlatmadan önce listedeki durumu kontrol edin."
-        : "Aktarım başlamadı: " + detail })
+      setMessage({ error: true, text: requestSent && unknownOutcome(error)
+        ? "İsteğin sonucu alınamadı. Tekrar denemeden önce listedeki güncel durumu kontrol edin."
+        : detail })
       await refreshAfterChange()
     } finally {
+      if (retry) {
+        rowLocks.current.delete(retry.id)
+        setBusyRecords(new Map(rowLocks.current))
+      }
       resetPasswords()
       setBusy(false)
       starting.current = false
@@ -171,7 +225,7 @@ export function TransfersPage() {
             {retry && <Button id="new-transfer" type="button" variant="outline" disabled={busy} onClick={newTransfer}>Yeni aktarım</Button>}
             <Button id="start" type="submit" size="lg" disabled={busy}>
               {busy && <Spinner aria-hidden="true" data-icon="inline-start" />}
-              {busy ? "Başlatılıyor…" : startLabel}
+              {busy ? pendingLabels[retry ? repeatAction(retry) : "start"] : startLabel}
               {!busy && <ArrowRight aria-hidden="true" data-icon="inline-end" />}
             </Button>
           </div>
@@ -180,8 +234,9 @@ export function TransfersPage() {
           {message && <Alert role={undefined} variant={message.error ? "destructive" : "default"}><AlertDescription>{message.text}</AlertDescription></Alert>}
         </div>
       </form>
-      <History records={records} loading={loading} status={status} feedback={feedback} refreshing={refreshing} busyRecords={busyRecords}
-        onRefresh={refresh}
+      <History records={records} loading={loading} status={status} refreshing={refreshing} busyRecords={busyRecords} rowFeedback={rowFeedback}
+        onRefresh={refreshNow}
+        onRowRefresh={record => runRowAction(record, "status", refresh)}
         onFiles={(record, trigger, pointer) => setDialog({ type: "files", record, trigger, pointer })}
         onDelete={(record, trigger, pointer) => setDialog({ type: "delete", record, trigger, pointer })}
         onRepeat={(record, trigger, pointer) => {
@@ -190,10 +245,13 @@ export function TransfersPage() {
           else repeat(record)
         }}
         onUpdate={prepareRetry}
-        onStop={record => runRowAction(record, async () => { await api(`/api/jobs/${record.id}/stop-active`, "POST", {}) })}
-        onCleanup={record => runRowAction(record, async () => {
+        onStop={record => runRowAction(record, "stop", async () => {
+          await api(`/api/jobs/${record.id}/stop-active`, "POST", {})
+          return "Durdurma isteği gönderildi. Sunucu sonucu bekleniyor."
+        })}
+        onCleanup={record => runRowAction(record, "cleanup", async () => {
           const result = await api<{ cleaned: boolean }>(`/api/jobs/${record.id}/cleanup`, "POST")
-          setFeedback(result.cleaned ? "Geçici kopyalar temizlendi." : "Geçici kopyalar korunuyor. Drive yedeğini ve hedef bağlantısını kontrol edin.")
+          return result.cleaned ? "Geçici kopyalar temizlendi." : "Geçici kopyalar korunuyor. Drive yedeğini ve hedef bağlantısını kontrol edin."
         })}
       />
       {dialog?.type === "files" && <FilesDialog dialog={dialog} onClose={closeDialog} />}
@@ -201,7 +259,7 @@ export function TransfersPage() {
         <TransferAlert dialog={dialog} onClose={closeDialog} onResume={() => repeat(dialog.record)} onDeleted={() => {
           setRecords(jobs => jobs.filter(job => job.id !== dialog.record.id))
           if (retry?.id === dialog.record.id) newTransfer()
-          setFeedback("Aktarım kaydı silindi.")
+          toast.success("Aktarım kaydı silindi.")
           refreshAfterChange()
         }} />
       )}

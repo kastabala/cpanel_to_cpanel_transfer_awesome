@@ -148,7 +148,9 @@ def snapshot(roots, hashes=True, on_file=None):
 
 
 def metadata(entries):
-    return sorted((e["path"], e["type"], e["size"], e["mtime_ns"], e["mode"], e.get("link")) for e in entries)
+    return sorted((entry["path"], entry["type"], entry["mode"],
+                   None if entry["type"] == "directory" else (entry["size"], entry["mtime_ns"], entry.get("link")))
+                  for entry in entries)
 
 
 def source_archive_space(roots, entries):
@@ -605,6 +607,13 @@ def write_tar(output, entries, manifest, compressed, on_file=None):
             check_stop()
             path = HOME / entry["path"]
             try:
+                if entry["type"] == "directory":
+                    directory = archive_file.gettarinfo(str(path), arcname=entry["path"])
+                    if directory is None or not directory.isdir() or stat.S_IMODE(directory.mode) != entry["mode"]:
+                        raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+                    directory.mtime = entry["mtime"]
+                    archive_file.addfile(directory)
+                    continue
                 current = path.lstat()
                 if (current.st_size, current.st_mtime_ns, stat.S_IMODE(current.st_mode)) != (entry["size"], entry["mtime_ns"], entry["mode"]):
                     raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")

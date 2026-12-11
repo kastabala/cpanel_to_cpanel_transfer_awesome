@@ -7,16 +7,17 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { canResumePublication, errorText, inFlight, labels, mailFormatConflict, needsMonitor, numberFormat, phases, size, transferProgress, type Transfer } from "./model"
+import { canResumePublication, errorText, inFlight, labels, mailFormatConflict, needsMonitor, numberFormat, pendingLabels, phases, size, transferProgress, type RowAction, type Transfer } from "./model"
 
 type HistoryProps = {
   records: Transfer[]
   loading: boolean
   refreshing: boolean
   status: string
-  feedback: string
-  busyRecords: ReadonlySet<string>
+  busyRecords: ReadonlyMap<string, RowAction>
+  rowFeedback: Record<string, { text: string; error?: boolean; stage?: string; stopPending?: boolean }>
   onRefresh: () => void
+  onRowRefresh: (record: Transfer) => void
   onFiles: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
   onDelete: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
   onRepeat: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
@@ -26,18 +27,17 @@ type HistoryProps = {
 }
 
 export function History(props: HistoryProps) {
-  const { records, loading, refreshing, status, feedback, onRefresh } = props
+  const { records, loading, refreshing, status, onRefresh } = props
   return (
     <section aria-labelledby="history-heading" className="grid min-w-0 gap-3">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 id="history-heading">Aktarım geçmişi</h2>
-        <Button id="refresh-history" type="button" variant="outline" size="lg" aria-disabled={refreshing || undefined} onClick={onRefresh}>
+        <Button id="refresh-history" type="button" variant="outline" size="lg" disabled={refreshing} onClick={onRefresh}>
           {refreshing ? <Spinner aria-hidden="true" data-icon="inline-start" /> : <RefreshCw aria-hidden="true" data-icon="inline-start" />}
           {refreshing ? "Güncelleniyor…" : "Şimdi güncelle"}
         </Button>
       </div>
       <p id="history-status" className="text-sm text-muted-foreground">{status}</p>
-      <p id="history-feedback" role="status" className={feedback ? "text-sm" : "sr-only"}>{feedback}</p>
       {records.length ? (
         <div className="overflow-hidden rounded-lg border bg-card">
           <Table className="history-table" role="table" aria-labelledby="history-heading">
@@ -73,12 +73,16 @@ function Cell({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function HistoryRow({ record, busyRecords, onFiles, onDelete, onRepeat, onUpdate, onStop, onCleanup, onRefresh }: HistoryProps & { record: Transfer }) {
+function HistoryRow({ record, busyRecords, rowFeedback, onFiles, onDelete, onRepeat, onUpdate, onStop, onCleanup, onRowRefresh }: HistoryProps & { record: Transfer }) {
   const reconnect = needsMonitor(record)
   const resume = canResumePublication(record)
   const retry = ["failed", "blocked", "stopped", "start_interrupted"].includes(record.stage) && !record.monitoring
   const removable = ["failed", "complete", "blocked", "stopped", "verification_required"].includes(record.stage) && !record.monitoring
-  const busy = busyRecords.has(record.id)
+  const action = busyRecords.get(record.id)
+  const feedback = rowFeedback[record.id]
+  const showFeedback = feedback?.text && (!feedback.stage || feedback.stage === record.stage)
+  const stopPending = Boolean(showFeedback && feedback.stopPending)
+  const repeating = action === "retry" || action === "reconnect" || action === "resume-publication"
   return (
     <TableRow role="row">
       {sides.map(side => (
@@ -88,7 +92,12 @@ function HistoryRow({ record, busyRecords, onFiles, onDelete, onRepeat, onUpdate
           {side === "source" && <Detail>{record.created_at ? new Date(record.created_at * 1000).toLocaleString("tr-TR") : "Önceki aktarım"}</Detail>}
         </Cell>
       ))}
-      <Cell label="Durum"><TransferStatus record={record} /></Cell>
+      <Cell label="Durum">
+        <TransferStatus record={record} />
+        <span role="status" className={showFeedback && !action ? "text-xs" : "sr-only"}>
+          {action ? pendingLabels[action] : showFeedback && <Detail error={feedback.error}>{feedback.text}</Detail>}
+        </span>
+      </Cell>
       <Cell label="Yedek">
         {record.drive_backup_id ? (
           <a className="inline-flex items-center gap-1.5 font-medium text-primary hover:underline" target="_blank"
@@ -99,20 +108,27 @@ function HistoryRow({ record, busyRecords, onFiles, onDelete, onRepeat, onUpdate
         {record.files !== undefined && <Detail>{record.files.toLocaleString("tr-TR")} dosya · {size(record.bytes)}</Detail>}
       </Cell>
       <Cell label="İşlemler">
-        <div className="row-actions flex flex-wrap gap-2">
+        <div className="row-actions flex flex-wrap gap-2" aria-busy={action !== undefined}>
           {record.stage !== "failed" && <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" onClick={e => onFiles(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Dosyalar</Button>}
-          <Button type="button" size="sm" variant="outline" onClick={onRefresh}>Durumu al</Button>
-          {(reconnect || retry) && (
-            <Button type="button" size="sm" variant="outline" disabled={busy} aria-haspopup={resume && record.resume_ready ? "dialog" : undefined}
+          <Button type="button" size="sm" variant="outline" disabled={action === "status"} onClick={() => onRowRefresh(record)}>
+            {action === "status" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "status" ? pendingLabels.status : "Durumu al"}
+          </Button>
+          {(reconnect || retry || repeating) && (
+            <Button type="button" size="sm" variant="outline" disabled={action !== undefined} aria-haspopup={resume && record.resume_ready ? "dialog" : undefined}
               onClick={e => onRepeat(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>
-              {reconnect ? "İzlemeyi bağla" : resume ? "Yedekten devam et" : record.stage === "start_interrupted" ? "Başlatmayı tamamla" : "Tekrar dene"}
+              {repeating && <Spinner aria-hidden="true" data-icon="inline-start" />}
+              {repeating ? pendingLabels[action] : reconnect ? "İzlemeyi bağla" : resume ? "Yedekten devam et" : record.stage === "start_interrupted" ? "Başlatmayı tamamla" : "Tekrar dene"}
             </Button>
           )}
-          {record.resume_ready && (reconnect || retry) && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onUpdate(record)}>Şifreleri güncelle</Button>}
-          {record.monitoring && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onStop(record)}>Durdur</Button>}
+          {record.resume_ready && (reconnect || retry) && <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onUpdate(record)}>Şifreleri güncelle</Button>}
+          {(record.monitoring || action === "stop") && <Button type="button" size="sm" variant="outline" disabled={action !== undefined || stopPending} onClick={() => onStop(record)}>
+            {action === "stop" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "stop" ? pendingLabels.stop : stopPending ? "Sunucu bekleniyor…" : "Durdur"}
+          </Button>}
           {record.stage === "complete" && record.target_cleanup?.cleaned === false && !record.monitoring &&
-            <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => onCleanup(record)}>Geçici kopyaları temizle</Button>}
-          {removable && <Button type="button" size="sm" variant="destructive" disabled={busy} aria-haspopup="dialog" onClick={e => onDelete(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Sil</Button>}
+            <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onCleanup(record)}>
+              {action === "cleanup" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "cleanup" ? pendingLabels.cleanup : "Geçici kopyaları temizle"}
+            </Button>}
+          {removable && <Button type="button" size="sm" variant="destructive" disabled={action !== undefined} aria-haspopup="dialog" onClick={e => onDelete(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Sil</Button>}
         </div>
       </Cell>
     </TableRow>
@@ -130,6 +146,7 @@ function TransferStatus({ record }: { record: Transfer }) {
   const proof = record.mail_verification
   const label = record.stage === "running" && progress?.paused
     ? progress.stopped ? "İşlem durdu" : "Durum belirsiz"
+    : record.stage === "files_complete" && progress?.paused ? "Posta doğrulaması bekleniyor"
     : labels[record.stage] || record.stage
   const tone = record.stage === "complete" ? "success"
     : record.stage === "failed" ? "error"
@@ -138,6 +155,7 @@ function TransferStatus({ record }: { record: Transfer }) {
     <>
       <Badge data-tone={tone}>{resume ? "Yedek hazır" : label}</Badge>
       {progress && <ProgressDetails record={record} progress={progress} />}
+      {record.stage === "files_complete" && <Detail>{progress?.paused ? "Dosyalar doğrulandı." : "Dosyalar doğrulandı · Posta kontrol ediliyor."}</Detail>}
       {proof?.matching && <Detail>{proof.target?.messages} posta mesajı doğrulandı</Detail>}
       {record.target_cleanup?.cleaned === false && <Detail>Hedefteki geçici kopyalar henüz temizlenmedi.</Detail>}
       {Object.entries(target?.mail_quota_adjustments || {}).map(([address, quota]) =>
@@ -156,6 +174,8 @@ function TransferStatus({ record }: { record: Transfer }) {
       ) : target?.stage === "publication_blocked" && target.conflicts?.length ? (
         <Detail error>{target.conflict_count} hedef dosyası farklı. İlk çakışma: {target.conflicts[0]}</Detail>
       ) : (record.last_error || record.connection_error) && <Detail error>{errorText(record.last_error || record.connection_error)}</Detail>}
+      {/Yedekleme bağlantısı|Google Drive bağlantısı|Yedekleme klasörü/.test(record.last_error || "") &&
+        <Button render={<a href="/settings" />} size="sm" variant="outline">Teknik ayarlar</Button>}
     </>
   )
 }
@@ -184,8 +204,9 @@ function ProgressDetails({ record, progress }: { record: Transfer; progress: Ret
             {" · %"}{Math.floor(value * 100 / total)}
           </Detail>
         </>
-      ) : showCounts && Number.isFinite(remote?.files_done) && <Detail>{numberFormat.format(Number(remote?.files_done))} dosya işlendi</Detail>}
-      {paused && <Detail error>{stopped ? "Uzak işlem çalışmıyor." : "Canlı ilerleme doğrulanamıyor. Son kayıt gösteriliyor."}</Detail>}
+      ) : showCounts && Number.isFinite(remote?.files_done) ? <Detail>{numberFormat.format(Number(remote?.files_done))} dosya işlendi</Detail>
+        : !paused && <Spinner aria-label="Sunucu durumu bekleniyor" />}
+      {paused && <Detail error>{stopped ? "Uzak işlem çalışmıyor." : "Canlı ilerleme doğrulanamıyor. Son kayıt gösteriliyor. Aktarım sunucuda devam ediyor olabilir."}</Detail>}
       {checkedAt && <Detail>Son sunucu yanıtı {new Date(checkedAt * 1000).toLocaleTimeString("tr-TR")}</Detail>}
     </>
   )

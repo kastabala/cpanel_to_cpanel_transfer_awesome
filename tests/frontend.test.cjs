@@ -112,7 +112,7 @@ test('a failed origin check or lost response never replays a transfer', async t 
     });
     await fillConnections(page);
     await start(page).click();
-    await page.getByText(/Başlatma sonucu/).waitFor();
+    await page.getByText(failure === 'network' ? /İsteğin sonucu alınamadı/ : 'Geçersiz kaynak.').waitFor();
     await start(page).waitFor();
     assert.equal(attempts, 1);
   }
@@ -155,7 +155,7 @@ test('start button shows pending state and prevents duplicate starts', async t =
   await fillConnections(page);
   await start(page).click();
   try {
-    const busy = button(page, 'Başlatılıyor…');
+    const busy = button(page, 'Kontrol ediliyor…');
     await busy.waitFor();
     assert.equal(await busy.isDisabled(), true);
     await page.locator('#transfer-form').dispatchEvent('submit', { cancelable: true, bubbles: true });
@@ -175,7 +175,7 @@ test('a persistent token rejection is retried only once', async t => {
   });
   await fillConnections(page);
   await start(page).click();
-  await page.getByText(/Başlatma sonucu: expired/).waitFor();
+  await page.locator('#form-status').getByText('expired').waitFor();
   assert.equal(attempts, 2);
 });
 
@@ -198,6 +198,8 @@ test('history preserves records on disconnect and does not overlap polls', async
     const request = page.waitForRequest('**/api/jobs');
     await poll(page);
     await request;
+    assert.equal(await button(page, 'Güncelleniyor…').count(), 0);
+    await button(page, 'Şimdi güncelle').click();
     await button(page, 'Güncelleniyor…').waitFor();
     await poll(page);
     assert.equal(await button(page, 'Güncelleniyor…').isDisabled(), true);
@@ -304,6 +306,64 @@ test('publication progress distinguishes fresh, stale and stopped snapshots', as
   await poll(page);
   await history(page).getByText('İşlem durdu').waitFor();
   assert.doesNotMatch(await history(page).innerText(), /Aktarılıyor/);
+});
+
+test('retry waits on its row and only new terminal outcomes notify', async t => {
+  const record = { id: 'job', stage: 'failed', resume_ready: true };
+  const previous = { id: 'old', stage: 'complete', source_username: 'previous' };
+  let release, calls = 0;
+  const pending = new Promise(resolve => { release = resolve; });
+  const page = await panel(t, async path => {
+    if (path === '/api/jobs') return reply([record, previous]);
+    if (path === '/api/jobs/job/retry') {
+      calls++;
+      await pending;
+      record.stage = 'running';
+      record.monitoring = true;
+      return reply({ id: 'job', stage: 'running' });
+    }
+  });
+  assert.equal(await page.getByText('Aktarım tamamlandı.', { exact: true }).count(), 0);
+  await button(page, 'Tekrar dene').click();
+  try {
+    const busy = button(page, 'Yeniden deneniyor…');
+    await busy.waitFor();
+    assert.equal(await busy.isDisabled(), true);
+    assert.equal(await start(page).isEnabled(), true);
+  } finally { release(); }
+  await history(page).getByText('Aktarılıyor', { exact: true }).waitFor();
+  record.stage = 'files_complete';
+  await poll(page);
+  await history(page).getByText('Dosyalar doğrulandı · Posta kontrol ediliyor.').waitFor();
+  assert.equal(await page.getByText('Aktarım tamamlandı.', { exact: true }).count(), 0);
+  record.stage = 'verification_required';
+  record.monitoring = false;
+  await poll(page);
+  await history(page).getByText('Doğrulama gerekli').waitFor();
+  record.stage = 'complete';
+  await poll(page);
+  const toast = page.getByText('Aktarım tamamlandı.', { exact: true });
+  await toast.waitFor();
+  await poll(page);
+  assert.equal(await toast.count(), 1);
+  assert.equal(calls, 1);
+});
+
+test('stop reports request acceptance until the real result is known', async t => {
+  const record = { id: 'job', stage: 'running', monitoring: true };
+  const page = await panel(t, path => {
+    if (path === '/api/jobs') return reply([record]);
+    if (path === '/api/jobs/job/stop-active') return reply({});
+  });
+  await button(page, 'Durdur').click();
+  await history(page).getByText('Durdurma isteği gönderildi. Sunucu sonucu bekleniyor.').waitFor();
+  assert.equal(await button(page, 'Sunucu bekleniyor…').isDisabled(), true);
+  assert.equal(await history(page).getByText('Durduruldu', { exact: true }).count(), 0);
+  record.stage = 'complete';
+  record.monitoring = false;
+  await poll(page);
+  await history(page).getByText('Tamamlandı', { exact: true }).waitFor();
+  assert.equal(await history(page).getByText(/Durdurma isteği gönderildi/).count(), 0);
 });
 
 test('settings preserves SSH ports, selected scope and separate operator actions', async t => {

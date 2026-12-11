@@ -73,7 +73,7 @@ Mac'te seçili bir Tailscale çıkış düğümü üzerinden kaynak SSH'ye ulaş
 
 Cloudflare WARP yalnızca **Local Proxy** modundaysa Docker Desktop için `socks5://host.docker.internal:40000` kullanılabilir. Büyük SSH anahtar değişimi paketleri bu yolda kesiliyorsa ve kaynak ED25519 sunucu anahtarı kullanıyorsa `MIGRATION_SSH_PROXY_COMPACT_KEX=1` ayarı, yalnızca proxy bağlantılarında daha kısa bir algoritma listesi gönderir.
 
-Compose projesi `cpanel-migration-mvp`, yerel `127.0.0.1` adresinde 8090 ve 8091 portlarını kullanır. Google OAuth dönüşü 8090 üzerinden çalışır. Servis yeniden başladığında geçmiş korunur. Google bağlantısı veya uzak iş izleme oturumu gerekiyorsa **Teknik ayarlar** üzerinden yeniden bağlanın.
+Compose projesi `cpanel-migration-mvp`, yerel `127.0.0.1` adresinde 8090 ve 8091 portlarını kullanır. Google OAuth dönüşü 8090 üzerinden çalışır. Servis yeniden başladığında geçmiş korunur ve panel şifreli kaydı kullanarak Google Drive bağlantısını yeniler. Google erişimi iptal edilmişse veya uzak işi yeniden izlemek gerekiyorsa **Teknik ayarlar** üzerinden yeniden bağlanın.
 
 ### Operatörün ilk hazırlığı
 
@@ -123,7 +123,7 @@ Kota, izin veya veri güvenliği doğrulanamıyorsa hedefe yazılmaz. Dosyanın 
 | SSH kimliği değişti | Sağlayıcıdan doğrulayın, güven kaydını güncelleyin ve uygulamayı yeniden oluşturun. |
 | Aktarım geçmişi okunamıyor | Yeni iş başlatmadan önce kayıt dosyasını yedekten kurtarın; güvenlik kontrolünü atlamayın. |
 
-Yerel `settings` adlı Compose volume'u adresleri, aktarım geçmişini ve Drive klasör eşlemesini tutar. `docker compose down` bu volume'u korur; **`docker compose down -v` geçmişi siler**. Yedeklerini alırken bu kayıtların kullanıcı/sunucu bilgileri içerdiğini dikkate alın.
+Yerel `settings` adlı Compose volume'u adresleri, aktarım geçmişini, Drive klasör eşlemesini ve şifreli bağlantı kayıtlarını tutar. Şifreleme anahtarı ayrı `credential-key` volume'undadır. `docker compose down` bu birimleri korur. **`docker compose down -v` geçmişi, kayıtlı bağlantıları ve anahtarı siler.** Birimleri yedeklerken ayrı saklayın.
 
 Hosting tarafındaki `~/.cpanel-migration/<aktarim-kimligi>/` alanı geçici arşiv, doğrulama kayıtları, Drive erişim belirteci ve hedefte çözme anahtarı içerebilir. Otomatik temizleme yoktur. Kurtarma ihtiyacı kalmadığında yalnızca ilgili işi seçerek temizleme ve Google erişimini iptal etme operatörün sorumluluğundadır. Hedef çözme anahtarı kaybolursa Drive'daki şifreli arşiv tek başına yeterli değildir.
 

@@ -1,3 +1,9 @@
+export class ApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 export const api = (() => {
   const meta = document.querySelector<HTMLMetaElement>('meta[name=csrf-token]')!;
   let refreshing: Promise<void> | null = null;
@@ -23,7 +29,7 @@ export const api = (() => {
       await refreshing;
       result = await send(path, method, body);
     }
-    if (!result.response.ok) throw new Error(typeof result.data.detail === 'string' ? result.data.detail : 'İşlem tamamlanamadı.');
+    if (!result.response.ok) throw new ApiError(result.response.status, typeof result.data.detail === 'string' ? result.data.detail : 'İşlem tamamlanamadı.');
     return result.data;
   };
 })();
