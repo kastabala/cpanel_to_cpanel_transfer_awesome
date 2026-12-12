@@ -111,11 +111,20 @@ def job_path(identifier):
     return DATA / ("job-" + identifier + ".json")
 
 
-def load_job(identifier, body):
+def read_record(identifier):
     try:
         job = json.loads(job_path(identifier).read_text())
     except (OSError, ValueError):
         raise HTTPException(404, "Aktarım bulunamadı.")
+    if job.get("id") != identifier:
+        raise HTTPException(409, "Aktarım kimliği eşleşmiyor.")
+    return job
+
+
+def load_job(identifier, body):
+    job = read_record(identifier)
+    if job.get("kind"):
+        raise HTTPException(409, "Bu işlem için yedekten aktarım seçeneklerini kullanın.")
     if job["source_host"] != body.source.host or job["target_host"] != body.target.host:
         raise HTTPException(409, "Sunucular kayıtlı aktarımla eşleşmiyor.")
     for side in ("source", "target"):
@@ -195,6 +204,70 @@ def get_job_connection(identifier, body):
     return restored
 
 
+REPLAY_RESERVED = {"preparing", "awaiting_approval", "publishing", "stopping", "reconciling",
+                   "verification_required"}
+REPLAY_STAGES = REPLAY_RESERVED | {"complete", "blocked", "failed", "stopped"}
+
+
+def endpoint_info(endpoint):
+    return endpoint.model_dump(exclude={"password"})
+
+
+def account_info(job, role):
+    return {"host": job[role + "_host"], "port": job.get(role + "_port", 22),
+            "username": job.get(role + "_username")}
+
+
+def server_keys(info):
+    host = info["host"] if info["port"] == 22 else "[{}]:{}".format(info["host"], info["port"])
+    keys = paramiko.HostKeys(str(Path(__file__).with_name("known_hosts"))).lookup(host)
+    return {key.get_base64() for key in keys.values()} if keys else set()
+
+
+def replay_credentials(job):
+    raw = connection_store.read(job_path(job["id"]).with_suffix(".connection"), job["id"])
+    result = {}
+    for role in ("original", "target"):
+        try:
+            endpoint = Endpoint.model_validate(raw[role])
+            if endpoint_info(endpoint) == account_info(job, role):
+                result[role] = endpoint
+        except (ValueError, KeyError, TypeError):
+            continue
+    return result
+
+
+def save_replay_credentials(job, endpoints):
+    path = job_path(job["id"]).with_suffix(".connection")
+    data = {role: dict(endpoint_info(ep), password=ep.password.get_secret_value())
+            for role, ep in endpoints.items()}
+    try:
+        connection_store.save(path, job["id"], data)
+        if replay_credentials(job) != endpoints:
+            raise ValueError()
+    except (ValueError, OSError):
+        raise HTTPException(409, "Şifreli bağlantı deposu kullanılamıyor.") from None
+
+
+def reserve_replay(origin, original, target, request_id):
+    # Caller serializes admission and deletion with PROBE_LOCK.
+    for row in saved_jobs():
+        if row.get("kind") == "replay" and row.get("request_id") == request_id:
+            if row["origin_job_id"] != origin["id"] or account_info(row, "target") != endpoint_info(target):
+                raise HTTPException(409, "Bu istek başka bir aktarıma ait.")
+            return read_record(row["id"])
+    admit_account(target)
+    job = {key: origin[key] for key in ("source_host", "source_username", "source_port", "drive_backup_id",
+           "drive_folder_id", "backup_name", "folders", "bytes", "files") if key in origin}
+    for role, endpoint in (("original", original), ("target", target)):
+        job.update({role + "_" + k: v for k, v in endpoint_info(endpoint).items()})
+    job.update(id=secrets.token_hex(12), kind="replay", origin_job_id=origin["id"], version=1,
+               stage="preparing", created_at=time.time(), request_id=request_id, cleaned=False)
+    save_replay_credentials(job, {"original": original, "target": target})
+    persist_job(job)
+    return job
+
+
 @app.get("/api/jobs")
 def saved_jobs():
     result = []
@@ -205,7 +278,10 @@ def saved_jobs():
                     or any(not isinstance(job.get(key), str) or not job[key] for key in ("id", "stage", "source_host", "target_host"))
                     or not re.fullmatch(r"[a-f0-9]{24}", job["id"])
                     or path.name != "job-" + job["id"] + ".json"
-                    or job["stage"] not in {"preparing", "prepared", "starting", "running", "start_interrupted", "files_complete", "verification_required", "complete", "failed", "blocked", "stopped"}
+                    or job.get("kind") not in (None, "replay")
+                    or (job.get("kind") == "replay" and (
+                        not re.fullmatch(r"[a-f0-9]{24}", job["origin_job_id"]) or job["stage"] not in REPLAY_STAGES))
+                    or (not job.get("kind") and job["stage"] not in {"preparing", "prepared", "starting", "running", "start_interrupted", "files_complete", "verification_required", "complete", "failed", "blocked", "stopped"})
                     or any(key in job and (not isinstance(job[key], str) or not job[key]) for key in ("source_username", "target_username"))
                     or any(key in job and (type(job[key]) is not int or not 1 <= job[key] <= 65535) for key in ("source_port", "target_port"))
                     or any(job.get(key) is not None and not isinstance(job[key], (int, float)) for key in ("created_at", "updated_at"))):
@@ -214,6 +290,14 @@ def saved_jobs():
             for key in ("folders", "source_username", "target_username", "source_port", "target_port", "created_at", "updated_at", "last_checked_at", "backup_name", "drive_folder_id", "drive_backup_id", "bytes", "files", "last_status", "last_error", "connection_error", "target_cleanup"):
                 if key in job: item[key] = job[key]
             item["monitoring"] = job["id"] in ACTIVE
+            if job.get("kind") == "replay":
+                for key in ("kind", "request_id", "origin_job_id", "version", "original_host", "original_username",
+                            "original_port", "preview", "completed_at", "cleaned", "partial", "progress"):
+                    if key in job:
+                        item[key] = job[key]
+                item["resume_ready"] = len(replay_credentials(job)) == 2
+                result.append(item)
+                continue
             item["resume_ready"] = job_connection(job["id"]) is not None
             if not item["monitoring"] and pending_worker_sides(job):
                 item["delete_needs_connection"] = cached_connection(job) is None
@@ -222,6 +306,13 @@ def saved_jobs():
             result.append(item)
         except (OSError, ValueError, KeyError, TypeError):
             raise HTTPException(409, "Aktarım geçmişi okunamıyor: " + path.name + ". Yeni aktarım başlatmadan önce kaydı kurtarın.")
+    linked = {}
+    for row in result:
+        if row.get("origin_job_id"):
+            linked.setdefault(row["origin_job_id"], []).append(row["id"])
+    for row in result:
+        if row["id"] in linked:
+            row["replay_ids"] = linked[row["id"]]
     return sorted(result, key=lambda item: item.get("created_at") or 0, reverse=True)
 
 
@@ -345,6 +436,10 @@ async def delete_transfer(identifier: str, body: DeleteTransfer):
         if (record["monitoring"]
                 or record["stage"] not in ("failed", "complete", "blocked", "stopped", "verification_required")):
             raise HTTPException(409, "Aktif aktarım silinemez.")
+        if record.get("replay_ids"):
+            raise HTTPException(409, "Bağlı denemeler silinmeden asıl aktarım silinemez.")
+        if record.get("kind") and (record["stage"] in REPLAY_RESERVED or not record["cleaned"]):
+            raise HTTPException(409, "Önce denemeyi sonuçlandırın ve geçici kopyaları temizleyin.")
         pending = pending_worker_sides(record)
         if pending:
             connection = body.connections or cached_connection(record)
@@ -360,7 +455,8 @@ async def delete_transfer(identifier: str, body: DeleteTransfer):
                 raise HTTPException(409, "Uzak işlem hâlâ çalışıyor veya durduğu doğrulanamadı. Kayıt ve yedek korunuyor.")
             record["last_status"].update(zip(pending, statuses))
             persist_job(record)
-        await trash_transfer_backup(record)
+        if not record.get("kind"):
+            await trash_transfer_backup(record)
         path.with_suffix(".files").unlink(missing_ok=True)
         path.with_suffix(".connection").unlink(missing_ok=True)
         path.unlink()
@@ -446,11 +542,21 @@ def begin_monitor(identifier, body):
 
 
 def admit_target(body, identifier=None):
+    admit_account(body.target, identifier)
+
+
+def admit_account(target, identifier=None):
+    info = endpoint_info(target)
     for previous in saved_jobs():
-        if (previous["id"] != identifier and previous["target_host"] == body.target.host
-                and previous.get("target_username", body.target.username) == body.target.username
-                and previous.get("target_port", 22) == body.target.port
-                and previous["stage"] in ("preparing", "prepared", "starting", "running", "start_interrupted")):
+        stages = REPLAY_RESERVED if previous.get("kind") else {
+            "preparing", "prepared", "starting", "running", "start_interrupted", "files_complete"}
+        if previous["id"] == identifier or previous["stage"] not in stages:
+            continue
+        other = account_info(previous, "target")
+        if other["username"] and other["username"] != target.username:
+            continue
+        if ((other["host"], other["port"]) == (target.host, target.port)
+                or server_keys(info) & server_keys(other)):
             raise HTTPException(409, "Bu hedef hesapta devam eden aktarım var. Listedeki aktarımın durumunu kontrol edin.")
 
 
@@ -708,7 +814,11 @@ async def publication_plan(identifier: str, body: Connections):
 
 @app.post("/api/jobs/{identifier}/publish")
 async def publish_migration(identifier: str, body: Connections):
-    load_job(identifier, body)
+    async with PROBE_LOCK:
+        job = load_job(identifier, body)
+        if job["stage"] == "complete":
+            raise HTTPException(409, "Tamamlanmış aktarım tekrar yayınlanamaz.")
+        admit_target(body, identifier)
     try:
         return await asyncio.to_thread(jobs.publish, body.target, identifier)
     except Exception as error:
