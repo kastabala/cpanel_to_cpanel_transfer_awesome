@@ -101,9 +101,9 @@ def start(identifier, body):
         if info["username"] == source["username"] and trusted & keys[0]:
             raise HTTPException(409, "İlk kaynak hesap hedef olarak kullanılamaz.")
     alternate = first["username"] != target["username"] or not keys[1] & keys[2]
-    saved = panel.job_connection(identifier)
-    password = body.original_password or (body.target.password if body.target and not alternate else None)
-    original = endpoint(first, password or (saved.target.password if saved else None))
+    original = endpoint(first, body.original_password) if body.original_password else panel.saved_first_target(identifier, first)
+    if original is None:
+        original = endpoint(first, body.target.password if body.target and not alternate else None)
     destination = body.target if alternate else original
     history = panel.saved_jobs()
     pinned = {role: sorted(jobs.key_digest(k) for k in trusted) for role, trusted in
@@ -127,7 +127,7 @@ def control(identifier, action, body):
         raise HTTPException(409, "Yazmaları durdurup güncel ve çakışmasız önizlemeyi onaylayın.")
     if action == "close" and not job.get("partial"):
         raise HTTPException(409, "Kısmi sonuç henüz doğrulanmadı.")
-    credentials = panel.replay_credentials(job)
+    credentials = panel.available_replay_credentials(job)
     for role in ("original", "target"):
         password = getattr(body, role + "_password")
         if role == "target" and not job["alternate"]:
@@ -138,6 +138,8 @@ def control(identifier, action, body):
         panel.admit_account(credentials["target"], identifier)
     if body.original_password or body.target_password:
         panel.save_replay_credentials(job, credentials)
+        if body.original_password:
+            job.pop("original_rejected", None)
     job["version"] += 1
     if action == "stop":
         job["stage"] = "stopping"
@@ -184,8 +186,13 @@ class Attempt:
             job["roles"].append(role)
             self.save()
         options.update(origin=job["origin_job_id"], generation=job["generation"])
-        result = await asyncio.to_thread(jobs.replay_call, self.credentials[role], job["keys"][role],
-                                         self.identifier, action, options)
+        try:
+            result = await asyncio.to_thread(jobs.replay_call, self.credentials[role], job["keys"][role],
+                                             self.identifier, action, options)
+        except jobs.SSHConnectionError as error:
+            if error.credentials_rejected and (role == "original" or not job["alternate"]):
+                self.save(original_rejected=True)
+            raise
         self.current()
         return result
 

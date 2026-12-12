@@ -60,6 +60,7 @@ def ssh_failure_message(error):
 class SSHConnectionError(RuntimeError):
     def __init__(self, endpoint, error, retry_after=None):
         self.account = (endpoint.host, endpoint.port, endpoint.username)
+        self.credentials_rejected = rejected_credentials(error)
         message = error if isinstance(error, str) else ssh_failure_message(error)
         if retry_after is not None:
             message += f" Yeni SSH denemesi için {retry_after} saniye bekleniyor."
@@ -84,7 +85,7 @@ def connect(endpoint):
                 failures = min(previous[0] + 1, 3) if previous else 1
                 delay = 15 * (2 ** failures)
                 SSH_BACKOFF[key] = (failures, time.monotonic() + delay, ssh_failure_message(error))
-                raise SSHConnectionError(endpoint, SSH_BACKOFF[key][2], delay) from None
+                raise SSHConnectionError(endpoint, error, delay) from None
             raise SSHConnectionError(endpoint, error) from None
         SSH_BACKOFF.pop(server, None)
         SSH_BACKOFF.pop(account, None)

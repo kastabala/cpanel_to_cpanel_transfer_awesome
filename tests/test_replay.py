@@ -284,3 +284,50 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(stopped['stage'], 'stopped')
         self.assertTrue(stopped['cleaned'])
         main.admit_account(self.body.target)
+
+    def test_replay_can_use_target_without_source_credentials(self):
+        self.api()
+        path = main.job_path(self.id).with_suffix('.connection')
+        saved = main.connection_store.read(path, self.id)
+        del saved['source']
+        main.connection_store.save(path, self.id, saved)
+        row = main.saved_jobs()[0]
+        self.assertFalse(row['resume_ready'])
+        self.assertTrue(row['original_ready'])
+        self.assertNotIn('secret', json.dumps(row))
+        ready = self.prepare()
+        self.assertEqual(ready['stage'], 'awaiting_approval')
+        self.assertEqual(main.replay_credentials(main.read_record(self.child))['original'], self.body.target)
+        self.assertEqual(main.connection_store.read(path, self.id), saved)
+
+    def test_mismatched_target_password_is_never_reused(self):
+        self.api()
+        path = main.job_path(self.id).with_suffix('.connection')
+        saved = main.connection_store.read(path, self.id)
+        for key, value in [('host', 'other.test'), ('port', 2200), ('username', 'other')]:
+            other = dict(saved, target={**saved['target'], key: value})
+            main.connection_store.save(path, self.id, other)
+            self.assertFalse(main.saved_jobs()[0]['original_ready'])
+            self.prepare(409)
+        self.assertFalse(self.calls)
+
+    def test_replay_can_recover_its_original_from_first_transfer(self):
+        self.api()
+        self.prepare()
+        main.job_path(self.child).with_suffix('.connection').unlink()
+        ready = self.wait()
+        self.assertTrue(ready['original_ready'])
+        self.assertTrue(ready['target_ready'])
+        self.assertEqual(self.approve(ready)['stage'], 'complete')
+
+    def test_rejected_first_login_can_be_corrected_without_changing_the_origin(self):
+        self.api()
+        denied = main.jobs.SSHConnectionError(self.body.target, main.paramiko.AuthenticationException())
+        with patch.object(main.jobs, 'replay_call', side_effect=denied):
+            blocked = self.prepare()
+        self.assertEqual(blocked['stage'], 'blocked')
+        self.assertFalse(blocked['original_ready'])
+        ready = self.action('recheck', blocked, confirmed=True, original_password='private-replacement')
+        self.assertTrue(ready['original_ready'])
+        self.assertEqual(ready['stage'], 'awaiting_approval')
+        self.assertEqual(main.job_connection(self.id).target, self.body.target)

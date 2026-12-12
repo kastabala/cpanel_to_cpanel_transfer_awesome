@@ -228,12 +228,12 @@ export function ReplayDialog({ dialog: { record, action, pointer }, onClose, cur
   const [error, setError] = useState("")
   const [uncertain, setUncertain] = useState(false)
   const [alternate, setAlternate] = useState(Boolean(record.alternate))
-  const [replaceOriginal, setReplaceOriginal] = useState(false)
   const [replaceTarget, setReplaceTarget] = useState(false)
   const [confirmed, setConfirmed] = useState(false)
   const [destination, setDestination] = useState({ host: "", username: "", port: "22" })
   const backup = origin || record
   const started = creating ? record.created_at : origin?.created_at
+  const originalReady = current?.original_ready ?? record.original_ready
   const original = accountName(record, creating ? "target" : "original")
   const target = creating && alternate ? `${destination.username.trim()}@${destination.host.trim()}:${destination.port}` : accountName(record, "target")
   const stale = !current || current.version !== record.version || current.preview?.digest !== record.preview?.digest ||
@@ -340,9 +340,13 @@ export function ReplayDialog({ dialog: { record, action, pointer }, onClose, cur
             {action === "close" && <p>{reviewText(record)} Bu deneme başarısız olarak kapatılacak. Değişiklikler geri alınmaz.</p>}
             {!blocked && (
               <>
-                {record.original_ready && <ReplayCheck label="İlk hedef şifresini yeniden gir" checked={replaceOriginal} onChange={setReplaceOriginal} />}
-                {(!record.original_ready || replaceOriginal) && <TextField label="İlk hedef şifresi" type="password" autoComplete="off"
-                  id="replay-original-password" name="original_password" required maxLength={4096} />}
+                {!originalReady && (
+                  <>
+                    <p>{creating ? "İlk hedef için kayıtlı şifre bulunamadı." : "İlk hedef için geçerli bir şifre gerekiyor."}</p>
+                    <TextField label="İlk hedef şifresi" type="password" autoComplete="off"
+                      id="replay-original-password" name="original_password" required maxLength={4096} />
+                  </>
+                )}
                 {alternate && !creating && record.target_ready && <ReplayCheck label="Yeni hedef şifresini yeniden gir" checked={replaceTarget} onChange={setReplaceTarget} />}
                 {alternate && (creating || !record.target_ready || replaceTarget) && <TextField key={target} label="Yeni hedef şifresi" type="password" autoComplete="off"
                   id="replay-target-password" name="target_password" required maxLength={4096} />}

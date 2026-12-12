@@ -447,6 +447,7 @@ for (const width of [375, 1280]) {
     assert.match(await dialog.innerText(), /first@original.example.com:2200/);
     assert.match(await dialog.innerText(), /drive\.file/);
     assert.equal(await dialog.locator('input[type=password]').count(), 0);
+    assert.doesNotMatch(await dialog.innerText(), /İlk hedef şifresi/);
     await page.keyboard.press('Escape');
     await page.waitForFunction(() => document.activeElement?.textContent === 'Yedekten tekrar aktar');
     await page.keyboard.press('Enter');
@@ -470,6 +471,7 @@ for (const width of [375, 1280]) {
     assert.match(await dialog.innerText(), /new@example.com.*oluşturulacak/);
     assert.match(await dialog.innerText(), /512 MiB/);
     assert.match(await dialog.innerText(), /biçimi değiştirilecek/);
+    assert.doesNotMatch(await dialog.innerText(), /İlk hedef şifresi/);
     const publish = button(dialog, 'Yayını onayla');
     assert.equal(await publish.isDisabled(), true);
     await dialog.getByRole('checkbox', { name: /Posta teslimini/ }).press('Space');
@@ -498,6 +500,7 @@ test('another target requires fresh consent and only the missing credentials', a
   await button(page, 'Yedekten tekrar aktar').click();
   const dialog = page.getByRole('dialog');
   assert.equal(await dialog.locator('input[type=password]').count(), 1);
+  assert.match(await dialog.innerText(), /kayıtlı şifre bulunamadı/);
   const consent = dialog.getByRole('checkbox', { name: /Hazırlığa/ });
   await consent.click();
   await dialog.getByRole('checkbox', { name: 'Farklı hedef kullan' }).press('Space');

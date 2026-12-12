@@ -229,17 +229,48 @@ def server_keys(info):
     return {key.get_base64() for key in keys.values()} if keys else set()
 
 
+def saved_endpoint(raw, role, expected):
+    try:
+        endpoint = Endpoint.model_validate(raw[role])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return endpoint if endpoint_info(endpoint) == expected else None
+
+
+def saved_first_target(identifier, expected):
+    raw = connection_store.read(job_path(identifier).with_suffix(".connection"), identifier)
+    if raw is None and identifier in RESUME_CONNECTIONS:
+        raw = {"target": RESUME_CONNECTIONS[identifier][0].target}
+    return saved_endpoint(raw, "target", expected)
+
+
 def replay_credentials(job):
     raw = connection_store.read(job_path(job["id"]).with_suffix(".connection"), job["id"])
     result = {}
     for role in ("original", "target"):
-        try:
-            endpoint = Endpoint.model_validate(raw[role])
-            if endpoint_info(endpoint) == account_info(job, role):
-                result[role] = endpoint
-        except (ValueError, KeyError, TypeError):
-            continue
+        endpoint = saved_endpoint(raw, role, account_info(job, role))
+        if endpoint:
+            result[role] = endpoint
     return result
+
+
+def available_replay_credentials(job):
+    credentials = replay_credentials(job)
+    same = account_info(job, "original") == account_info(job, "target")
+    if job.get("original_rejected"):
+        credentials.pop("original", None)
+        if same:
+            credentials.pop("target", None)
+        return credentials
+    if "original" not in credentials:
+        original = credentials.get("target") if same else None
+        if not original:
+            original = saved_first_target(job["origin_job_id"], account_info(job, "original"))
+        if original:
+            credentials["original"] = original
+    if same and "original" in credentials:
+        credentials["target"] = credentials["original"]
+    return credentials
 
 
 def save_replay_credentials(job, endpoints):
@@ -303,7 +334,7 @@ def saved_jobs():
                             "original_port", "preview", "completed_at", "cleaned", "partial", "progress", "alternate", "review"):
                     if key in job:
                         item[key] = job[key]
-                creds = replay_credentials(job)
+                creds = available_replay_credentials(job)
                 item.update(monitoring=job["id"] in replay.tasks, original_ready="original" in creds,
                             target_ready="target" in creds, resume_ready=len(creds) == 2)
                 result.append(item)
@@ -311,7 +342,8 @@ def saved_jobs():
             item["resume_ready"] = job_connection(job["id"]) is not None
             if job["stage"] == "complete":
                 reason = replay.ineligible(job, item["monitoring"])
-                item.update(replay_available=not reason, replay_reason=reason, original_ready=item["resume_ready"])
+                item.update(replay_available=not reason, replay_reason=reason,
+                            original_ready=item["resume_ready"] or saved_first_target(job["id"], account_info(job, "target")) is not None)
             if not item["monitoring"] and pending_worker_sides(job):
                 item["delete_needs_connection"] = cached_connection(job) is None
             if "mail_verification" in job:
