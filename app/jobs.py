@@ -196,7 +196,15 @@ def replay_call(endpoint, keys, identifier, action, options):
         key = client.get_transport().get_remote_server_key()
         if key_digest(key.get_base64()) not in keys:
             raise RuntimeError("REPLAY_HOST_CHANGED")
-        return call(client, "replay-" + action, identifier, options, timeout=86400)
+        if action not in ("status", "stop"):
+            return call(client, "replay-" + action, identifier, options, timeout=86400)
+        # Paramiko's channel read timeout does not bound recv_exit_status().
+        deadline = threading.Timer(240, client.close)
+        deadline.start()
+        try:
+            return call(client, "replay-" + action, identifier, options, timeout=240)
+        finally:
+            deadline.cancel()
 
 
 def call(client, action, identifier, options=None, timeout=240):

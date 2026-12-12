@@ -260,3 +260,27 @@ class ReplayTests(unittest.TestCase):
                                 env=dict(os.environ, HOME=str(main.DATA)), timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(json.loads(result.stdout)['absent'])
+
+    def test_control_commands_have_shorter_ssh_timeout_than_transfers(self):
+        with patch.object(main.jobs, 'connect') as connect, patch.object(main.jobs, 'call') as call:
+            client = connect.return_value.__enter__.return_value
+            client.get_transport.return_value.get_remote_server_key.return_value.get_base64.return_value = 'host-key'
+            for action in ('status', 'stop', 'download', 'publish'):
+                main.jobs.replay_call(self.body.target, [main.jobs.key_digest('host-key')], self.id, action, {})
+                if action in ('status', 'stop'):
+                    self.assertLessEqual(call.call_args.kwargs['timeout'], 240)
+                else:
+                    self.assertEqual(call.call_args.kwargs['timeout'], 86400)
+
+    def test_timed_out_stop_keeps_reservation_until_reconnect(self):
+        self.api()
+        ready = self.prepare()
+        with patch.object(main.jobs, 'replay_call', side_effect=TimeoutError()):
+            pending = self.action('stop', ready)
+        self.assertEqual(pending['stage'], 'stopping')
+        with self.assertRaises(main.HTTPException):
+            main.admit_account(self.body.target)
+        stopped = self.action('reconnect', pending)
+        self.assertEqual(stopped['stage'], 'stopped')
+        self.assertTrue(stopped['cleaned'])
+        main.admit_account(self.body.target)
