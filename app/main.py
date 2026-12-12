@@ -15,7 +15,7 @@ import datetime
 
 import paramiko
 import httpx
-from . import connection_store, drive_control, jobs
+from . import connection_store, drive_control, jobs, replay
 from .drive_worker import archive_retry_allowed
 from .drive_control import connection as google_connection
 from .drive_control import router as drive_router
@@ -136,6 +136,11 @@ def load_job(identifier, body):
     return job
 
 
+def protect_origin(job):
+    if job["stage"] == "complete" and any(row.get("origin_job_id") == job["id"] for row in saved_jobs()):
+        raise HTTPException(409, "Bağlı denemelerin ilk aktarım kaydı korunuyor.")
+
+
 def persist_job(job):
     with LOCK:
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -249,7 +254,7 @@ def save_replay_credentials(job, endpoints):
         raise HTTPException(409, "Şifreli bağlantı deposu kullanılamıyor.") from None
 
 
-def reserve_replay(origin, original, target, request_id):
+def reserve_replay(origin, original, target, request_id, **details):
     # Caller serializes admission and deletion with PROBE_LOCK.
     for row in saved_jobs():
         if row.get("kind") == "replay" and row.get("request_id") == request_id:
@@ -262,7 +267,8 @@ def reserve_replay(origin, original, target, request_id):
     for role, endpoint in (("original", original), ("target", target)):
         job.update({role + "_" + k: v for k, v in endpoint_info(endpoint).items()})
     job.update(id=secrets.token_hex(12), kind="replay", origin_job_id=origin["id"], version=1,
-               stage="preparing", created_at=time.time(), request_id=request_id, cleaned=False)
+               stage="preparing", created_at=time.time(), request_id=request_id, cleaned=False,
+               generation=1, roles=[], **details)
     save_replay_credentials(job, {"original": original, "target": target})
     persist_job(job)
     return job
@@ -292,13 +298,18 @@ def saved_jobs():
             item["monitoring"] = job["id"] in ACTIVE
             if job.get("kind") == "replay":
                 for key in ("kind", "request_id", "origin_job_id", "version", "original_host", "original_username",
-                            "original_port", "preview", "completed_at", "cleaned", "partial", "progress"):
+                            "original_port", "preview", "completed_at", "cleaned", "partial", "progress", "alternate", "review"):
                     if key in job:
                         item[key] = job[key]
-                item["resume_ready"] = len(replay_credentials(job)) == 2
+                creds = replay_credentials(job)
+                item.update(monitoring=job["id"] in replay.tasks, original_ready="original" in creds,
+                            target_ready="target" in creds, resume_ready=len(creds) == 2)
                 result.append(item)
                 continue
             item["resume_ready"] = job_connection(job["id"]) is not None
+            if job["stage"] == "complete":
+                reason = replay.ineligible(job, item["monitoring"])
+                item.update(replay_available=not reason, replay_reason=reason, original_ready=item["resume_ready"])
             if not item["monitoring"] and pending_worker_sides(job):
                 item["delete_needs_connection"] = cached_connection(job) is None
             if "mail_verification" in job:
@@ -314,6 +325,36 @@ def saved_jobs():
         if row["id"] in linked:
             row["replay_ids"] = linked[row["id"]]
     return sorted(result, key=lambda item: item.get("created_at") or 0, reverse=True)
+
+
+class ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern="^[a-f0-9]{32}$")
+    confirmed: bool = Field(strict=True)
+    original_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    target: Endpoint | None = None
+
+
+class ReplayAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, ge=1)
+    confirmed: bool = Field(default=False, strict=True)
+    writes_paused: bool = Field(default=False, strict=True)
+    digest: str | None = None
+    original_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    target_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+
+
+@app.post("/api/jobs/{identifier}/replay")
+async def start_replay(identifier: str, body: ReplayRequest):
+    async with PROBE_LOCK:
+        return replay.start(identifier, body)
+
+
+@app.post("/api/jobs/{identifier}/replay/{action}")
+async def control_replay(identifier: str, action: str, body: ReplayAction):
+    async with PROBE_LOCK:
+        return replay.control(identifier, action, body)
 
 
 def new_record(body):
@@ -735,11 +776,13 @@ async def retry_transfer(identifier: str, body: Connections | None = None, websi
 @app.post("/api/jobs/{identifier}/status")
 async def migration_status(identifier: str, body: Connections):
     job = load_job(identifier, body)
+    protect_origin(job)
     try:
         sides = ("source", "target")
         results = await asyncio.gather(*(asyncio.to_thread(jobs.status, getattr(body, side), identifier)
                                          for side in sides), return_exceptions=True)
         job = load_job(identifier, body)
+        protect_origin(job)
         now = time.time()
         if any(isinstance(result, Exception) for result in results):
             last = job.setdefault("last_status", {})
@@ -785,7 +828,7 @@ async def migration_status(identifier: str, body: Connections):
 
 @app.post("/api/jobs/{identifier}/stop")
 async def stop_migration(identifier: str, body: Connections):
-    load_job(identifier, body)
+    protect_origin(load_job(identifier, body))
     try:
         source, target = await asyncio.gather(asyncio.to_thread(jobs.stop, body.source, identifier),
                                                asyncio.to_thread(jobs.stop, body.target, identifier))
@@ -819,10 +862,14 @@ async def publish_migration(identifier: str, body: Connections):
         if job["stage"] == "complete":
             raise HTTPException(409, "Tamamlanmış aktarım tekrar yayınlanamaz.")
         admit_target(body, identifier)
-    try:
-        return await asyncio.to_thread(jobs.publish, body.target, identifier)
-    except Exception as error:
-        raise HTTPException(409, "Yayınlama başlatılmadı: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
+        try:
+            result = await asyncio.to_thread(jobs.publish, body.target, identifier)
+        except Exception as error:
+            raise HTTPException(409, "Yayınlama başlatılamadı: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
+        job["stage"] = "running"
+        persist_job(job)
+        begin_monitor(identifier, body)
+        return result
 
 
 @app.post("/api/jobs/{identifier}/resume-publication")
@@ -890,6 +937,7 @@ async def cleanup_transfer(identifier: str):
 @app.post("/api/jobs/{identifier}/verify-mail")
 async def verify_mail(identifier: str, body: Connections):
     job = load_job(identifier, body)
+    protect_origin(job)
     if "mail" not in job.get("folders", ["mail"]):
         raise HTTPException(409, "Bu aktarım posta dosyalarını içermiyor.")
     try:
@@ -928,6 +976,7 @@ async def verify_mail(identifier: str, body: Connections):
             source, target = await read_mail_statuses()
             matches = comparable(source) == comparable(target)
         job = load_job(identifier, body)
+        protect_origin(job)
         result = dict(job.get("mail_verification", {}), matching=matches, source=source, target=target)
         result.setdefault("mailbox_password_login", "NOT_VERIFIED")
         result.setdefault("new_message_delivery", "NOT_VERIFIED")
@@ -969,6 +1018,7 @@ async def reconnect(identifier: str, body: Connections | None = None):
         supplied = body is not None
         body = get_job_connection(identifier, body)
         record = load_job(identifier, body)
+        protect_origin(record)
         if supplied:
             save_connection(identifier, body)
         try:
@@ -1028,6 +1078,10 @@ def cache_inventory(identifier, body, target_first=False):
             continue
     else:
         raise RuntimeError("Aktarım envanteri alınamadı.")
+    save_inventory(path, entries)
+
+
+def save_inventory(path, entries):
     with tempfile.NamedTemporaryFile(mode="w", dir=DATA, delete=False) as stream:
         temporary = Path(stream.name)
         try:

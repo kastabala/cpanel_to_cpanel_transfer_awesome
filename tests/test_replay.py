@@ -24,7 +24,7 @@ class ReplayTests(unittest.TestCase):
         self.headers = {"x-csrf-token": main.TOKEN}
         self.body = main.Migration(source=dict(host='src.test', username='from', password='old-secret'),
                                    target=dict(host='dst.test', username='to', password='secret'), folders=['public_html'])
-        self.origin = dict(main.new_record(self.body), stage="complete", drive_backup_id='folder', drive_folder_id='root')
+        self.origin = dict(main.new_record(self.body), stage="complete", bytes=123, drive_backup_id='folder', drive_folder_id='root')
         main.persist_job(self.origin)
         self.id = self.origin['id']
 
@@ -49,3 +49,214 @@ class ReplayTests(unittest.TestCase):
             trash.assert_not_called()
         self.assertFalse(main.job_path(child['id']).with_suffix('.connection').exists())
         self.assertEqual(self.origin, main.load_job(self.id, self.body))
+
+    def api(self):
+        self.calls = []
+        self.pin = dict(job=self.id, sha256='b'*64, bytes=100, version='1', file_id='payload')
+        self.preview = dict(digest='f'*64, conflict_count=0, additions=1, identical=2,
+                            conflicts=[], mailboxes=[], format_change=False, quotas=[])
+        self.verified = dict(verified=True, digest=self.preview['digest'], completed_at=1000)
+        self.status = dict(running=False, started=False)
+        self.errors = {}
+
+        def remote(ep, keys, identifier, action, options):
+            self.assertNotEqual(ep.host, 'src.test')
+            self.calls.append((ep.host, action))
+            if action in self.errors:
+                raise RuntimeError(self.errors[action])
+            return dict(original={'evidence': None}, recipient={'public_key': 'pub'},
+                        download={'downloaded': True}, seal={'envelope': 'private-value'},
+                        stage={'manifest_sha256': 'd'*64}, inventory={'entries': []},
+                        preview=self.preview, publish=self.verified, status=self.status, stop=self.status,
+                        verify=self.verified, cleanup={'cleaned': True})[action]
+
+        for ctx in (patch.object(main, 'server_keys', lambda info: {info['host'].replace('alias.', '')}),
+                    patch.object(main.jobs, 'replay_call', remote, create=True),
+                    patch.object(main.drive_control, 'replay_archive', AsyncMock(return_value=(self.pin, 'private-token')))):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+        self.client = self.enterContext(self.client)
+        main.save_connection(self.id, self.body)
+
+    def post(self, path, code=200, **body):
+        response = self.client.post('/api/jobs/'+path, headers=self.headers, json=body)
+        self.assertEqual(response.status_code, code, response.text)
+        return response.json()
+
+    def prepare(self, code=200, **body):
+        data = self.post(self.id+'/replay', code, confirmed=True, request_id='a'*32, **body)
+        if code == 200:
+            self.child = data['id']
+            return self.wait()
+
+    def wait(self):
+        import time
+        for _ in range(300):
+            row = next(x for x in main.saved_jobs() if x['id'] == self.child)
+            if not row['monitoring']:
+                self.assertNotIn('private-', json.dumps(row) + main.job_path(self.child).read_text())
+                return row
+            time.sleep(.01)
+        self.fail('worker still active')
+
+    def action(self, action, row, code=200, **body):
+        self.post(self.child+'/replay/'+action, code, version=row['version'], **body)
+        return self.wait()
+
+    def approve(self, row, code=200):
+        return self.action('approve', row, code, confirmed=True, writes_paused=True, digest=row['preview']['digest'])
+
+    def test_prepare_approve_and_no_source_calls(self):
+        self.api()
+        row = self.prepare()
+        self.assertEqual(row['stage'], 'awaiting_approval', row)
+        self.assertEqual(self.prepare(), row)
+        self.assertNotIn(('dst.test', 'publish'), self.calls)
+        self.action('approve', row, 409, confirmed=True, digest=self.preview['digest'])
+        self.action('approve', row, 422, target={'host': 'other'})
+        self.action('approve', row, 409, confirmed=True, writes_paused=True, digest='4'*64)
+        done = self.approve(row)
+        self.assertEqual(done['stage'], 'complete')
+        self.assertTrue(done['cleaned'])
+        self.approve(row, 409)
+        self.assertEqual(self.calls.count(('dst.test', 'publish')), 1)
+        self.assertEqual(main.read_record(self.id), self.origin)
+        self.assertEqual(self.client.get('/api/jobs/'+self.child+'/files').json()['total'], 0)
+
+    def test_lost_publish_response_keeps_account_until_verified(self):
+        self.api()
+        row = self.prepare()
+        self.errors.update(publish='private-token', status='private-token')
+        pending = self.approve(row)
+        self.assertEqual(pending['stage'], 'reconciling')
+        with self.assertRaises(main.HTTPException):
+            main.admit_account(self.body.target.model_copy(update={'host':'alias.dst.test'}))
+        del self.errors['status']
+        self.status.update(started=True, **self.verified)
+        done = self.action('reconnect', pending)
+        self.assertEqual(done['completed_at'], 1000)
+        self.assertEqual(self.calls.count(('dst.test', 'publish')), 1)
+
+    def test_partial_publication_needs_review(self):
+        self.api()
+        row = self.prepare()
+        self.errors.update(publish='private-token', verify='REPLAY_MAIL_MISMATCH')
+        self.status.update(started=True, digest=self.preview['digest'])
+        pending = self.approve(row)
+        self.assertEqual(pending['stage'], 'verification_required')
+        self.action('close', pending, 409, confirmed=True)
+        self.status.update(review=dict(added=1, missing=2, changed=1, mailboxes_created=0), review_digest='3'*64)
+        pending = self.action('verify', pending)
+        self.assertTrue(pending['partial'])
+        done = self.action('close', pending, confirmed=True)
+        self.assertEqual(done['stage'], 'failed')
+        main.admit_account(self.body.target)
+
+    def test_alternate_access_and_source_alias(self):
+        self.api()
+        target = dict(host='alias.src.test', username='from', password='private-pass')
+        self.prepare(409, target=target)
+        target.update(host='new.test')
+        row = self.prepare(target=target)
+        self.assertEqual([host for host, action in self.calls if action == 'download'], ['dst.test', 'new.test'])
+        self.assertIn(('dst.test','seal'), self.calls)
+        self.assertEqual(self.approve(row)['stage'], 'complete')
+
+    def test_key_missing_blocks_before_recipient(self):
+        self.api()
+        self.errors['original'] = 'REPLAY_ORIGINAL_KEY_UNAVAILABLE'
+        row = self.prepare(target=dict(host='new.test', username='to', password='private-pass'))
+        self.assertEqual(row['stage'], 'blocked')
+        self.assertNotIn('new.test', [host for host, action in self.calls])
+        self.assertEqual(self.action('stop', row)['stage'], 'stopped')
+
+    def test_drive_change_requires_fresh_approval(self):
+        self.api()
+        row = self.prepare()
+        self.pin.update(version='2')
+        blocked = self.approve(row)
+        self.assertEqual(blocked['stage'], 'blocked')
+        self.assertNotIn(('dst.test','publish'), self.calls)
+        ready = self.action('recheck', blocked, confirmed=True)
+        self.assertEqual(ready['stage'], 'awaiting_approval')
+        self.approve(row, 409)
+        self.assertTrue(self.action('stop', ready)['cleaned'])
+
+    def test_legacy_routes_cannot_publish_or_rewrite_evidence(self):
+        self.api()
+        self.prepare()
+        data = {role: dict(main.endpoint_info(ep), password='pass')
+                for role, ep in [('source', self.body.source), ('target', self.body.target)]}
+        with patch.object(main.jobs, 'publish') as publish, patch.object(main.jobs, 'status') as status:
+            for route in ('status', 'publish', 'verify-mail', 'reconnect', 'start', 'retry'):
+                self.post(self.child+'/'+route, 409, **data)
+            self.post(self.id+'/status', 409, **data)
+            self.post(self.id+'/reconnect', 409, **data)
+            status.assert_not_called()
+            publish.assert_not_called()
+        self.assertEqual(main.read_record(self.id), self.origin)
+
+    def test_stopped_worker_or_missing_receipt_cannot_release_account(self):
+        self.api()
+        ready = self.prepare()
+        self.errors['publish'] = 'network'
+        self.status.update(absent=True)
+        unknown = self.approve(ready)
+        self.assertEqual(unknown['stage'], 'reconciling')
+        with self.assertRaises(main.HTTPException):
+            main.admit_account(self.body.target)
+        self.action('close', unknown, 409, confirmed=True)
+        self.assertEqual(self.client.request('DELETE', '/api/jobs/'+self.child, headers=self.headers,
+                                             json={'confirmed':True}).status_code, 409)
+
+    def test_early_stop_cannot_be_overwritten_by_late_result(self):
+        import threading
+        self.api()
+        call = main.jobs.replay_call
+        entered, release = threading.Event(), threading.Event()
+        def delayed(*args):
+            if args[3] == 'original':
+                entered.set()
+                release.wait(3)
+            return call(*args)
+        with patch.object(main.jobs, 'replay_call', delayed):
+            try:
+                response = self.post(self.id+'/replay', confirmed=True, request_id='c'*32)
+                self.child = response['id']
+                self.assertTrue(entered.wait(2))
+                result = self.action('stop', main.read_record(self.child))
+                self.assertEqual(result['stage'], 'stopped')
+            finally:
+                release.set()
+        self.assertEqual(self.wait()['stage'], 'stopped')
+        self.assertNotIn(('dst.test', 'download'), self.calls)
+
+    def test_password_reentry_does_not_change_first_account(self):
+        self.api()
+        main.job_path(self.id).with_suffix('.connection').unlink()
+        self.prepare(409)
+        ready = self.prepare(original_password='private-first')
+        main.job_path(self.child).with_suffix('.connection').unlink()
+        self.action('stop', ready, 409)
+        self.assertTrue(self.action('stop', ready, original_password='private-second')['cleaned'])
+        self.assertFalse(main.job_path(self.id).with_suffix('.connection').exists())
+
+    def test_historical_mail_must_be_complete_and_consistent(self):
+        self.api()
+        self.origin['folders'] = ['mail', 'etc']
+        for proof in [None, dict(matching=True, source=dict(messages=0, accounts=[]), target={})]:
+            self.origin['mail_verification'] = proof
+            main.persist_job(self.origin)
+            self.assertFalse(main.saved_jobs()[0]['replay_available'])
+            self.prepare(409)
+        self.assertFalse(self.calls)
+
+    def test_ssh_worker_payload_reads_stdin_on_isolated_host(self):
+        import subprocess
+        import sys
+        payload = main.jobs.replay_payload() + json.dumps(dict(origin=self.id, generation=1)).encode()
+        result = subprocess.run([sys.executable, '-c', main.jobs.WORKER_BOOTSTRAP, 'replay-status', 'c'*24],
+                                input=payload, capture_output=True, cwd=main.DATA,
+                                env=dict(os.environ, HOME=str(main.DATA)), timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)['absent'])
