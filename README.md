@@ -98,6 +98,8 @@ Sunucu adresleri hatırlanır. cPanel şifreleri tekrar deneme ve izleme için b
 
 ## Tamamlanmış bir aktarımı yedekten tekrarlama
 
+**İlk hedefi kapatmadan önce** `~/.cpanel-migration/<ilk-aktarım-kimliği>/` dizinini ve içindeki GPG özel anahtarını koruyun. Mevcut sürümde Drive arşivi tek başına kurtarma sağlamaz. [Yerel ve Drive anahtar kopyaları için çözüm notu](docs/solutions/drive-yedeklerinde-anahtar-kurtarma.md) yeni yedeklere uygulanacak koşulları açıklar.
+
 1. Geçmişte tamamlanan ilk aktarımda **Yedekten tekrar aktar** seçin. Yedeğin adını, Drive klasörünü, ilk aktarım tarihini, boyutunu ve klasörlerini kontrol edin. Panel eski yedeği kullanır. Kaynağa bağlanmaz ve sonradan değişen dosyaları kaynaktan almaz.
 2. İlk hedef varsayılan olarak seçilir. İlk hedefte özgün aktarım dizini ve GPG özel anahtarı durmalıdır. Kayıtlı şifre yoksa ilk hedef hesabının güncel şifresini panele girin. Panel, aynı yedeğe bağlı denemenin şifreli bağlantı kaydı durduğu ve hesap ile SSH sunucu kimliği eşleştiği sürece doğrulanmış şifreyi sonraki denemelerde kullanır. SSH kimliği güvenilir olmayan sunuculara veya ilk kaynak hesabına işlem yapılamaz.
 3. **Farklı hedef kullan** seçildiğinde iki hesabın da erişilebilir olması gerekir. İlk hedefte GPG `--show-only-session-key`, yeni hedefte `--override-session-key-fd` desteği aranır. İki hesap da şifreli arşivi Drive’dan indirir. İlk hedef yalnızca bu arşivin oturum anahtarını yeni hedefin geçici anahtarına şifreler. İlk özel anahtar ilk hedefte kalır.
@@ -107,7 +109,9 @@ Sunucu adresleri hatırlanır. cPanel şifreleri tekrar deneme ve izleme için b
 
 Bağlantı koparsa denemede **Yeniden bağlan** seçin. Panel sonucu sorgular. Belirsiz sonuçta hedef ayrılmış kalır. **Sonucu doğrula** yarım yayını tekrarlamaz. Kısmi değişiklikler kesinleştikten sonra incelemeyi kapatırsanız deneme başarısız olarak kalır. Otomatik geri alma yapılmaz.
 
-Denemeye ait geçici kopyalar silinemediyse **Geçici kopyaları temizle** seçin. Temizlik sonucu aktarım sonucundan ayrıdır. Sonuçlanmış ve temizlenmiş bir denemeyi silmek ortak Drive yedeğini veya ilk kaydı etkilemez. Bağlı denemeler varken ilk kayıt silinemez. İlk kaydı sonradan silmek Drive yedeğini de çöp kutusuna taşır.
+İlk aktarımın altında **Tekrar aktarımlar** bölümünü açın. Denemeler en yeniden en eskiye sıralanır. **Yayın engellendi** durumunda geçici kopyalar temizlenmişse doğrudan **Sil** seçeneğini kullanabilirsiniz. Düğme kapalıysa yanındaki açıklamayı izleyin.
+
+**Sil** yalnızca seçtiğiniz denemeyi ve ona ait kayıtlı bağlantıyı kaldırır. Başka kayıtlı bağlantı yoksa sonraki denemede şifre gerekebilir. İlk aktarım ve ortak Drive yedeği korunur. Bağlı denemeler varken ilk kayıt silinemez. İlk kaydı sonradan silmek Drive yedeğini de çöp kutusuna taşır.
 
 ## Veri koruması ve sonuçlar
 

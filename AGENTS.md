@@ -7,6 +7,7 @@
 - Ortak renk ve durum token'ları `frontend/src/index.css` içindedir. Arayüz kaynakları `frontend/src` altındadır. `app/static/sdk` derleme çıktısını depoya eklemeyin.
 - Dosyalar hosting sunucuları ve yetkili Drive klasörü arasında aktarılır. Panel yalnızca işlemi yönetir. Yalnızca `public_html`, `etc` ve `mail` kapsam içindedir.
 - Aktarım şifrelerini yalnızca yerel şifreli bağlantı deposunda tutun. Anahtar ayrı Docker birimindedir. Şifreleri API yanıtlarına, iş kayıtlarına veya günlüklere eklemeyin. Arşiv bütünlüğü, hedef kapasitesi ve çakışma kontrollerini koruyun. Gerçek aktarım için operatör onayı alın.
+- Yeni yedekleme akışlarında her arşivin GPG özel anahtarını hem operatörün şifreli deposunda hem de ilgili Drive yedek klasöründe şifreli saklayın. Drive kopyasını açan kurtarma anahtarını ayrı tutun. İki kopyayı da doğrulamadan yedeği hazır saymayın. [Anahtar kurtarma koşulları](docs/solutions/drive-yedeklerinde-anahtar-kurtarma.md) geçerlidir.
 - Doğrulama komutları README içindedir.
 
 ## Compound Engineering becerileri
