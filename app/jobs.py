@@ -3,6 +3,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 import base64
 import datetime
+import hashlib
+from functools import lru_cache
 import json
 import math
 import os
@@ -172,10 +174,36 @@ def capacity_detail(code, details):
     return code
 
 
+@lru_cache(maxsize=1)
+def replay_payload():
+    # Remote accounts have Python but no checkout. Load the same modules used by local tests.
+    bootstrap = ["import types, sys", "sys.modules['app'] = types.ModuleType('app')"]
+    for name in ("drive_worker", "replay_crypto", "replay_preview", "replay_worker"):
+        source = Path(__file__).with_name(name + ".py").read_text()
+        bootstrap.extend([f"m = types.ModuleType('app.{name}')",
+                          f"sys.modules[m.__name__] = sys.modules['app'].{name} = m",
+                          f"exec(compile({source!r}, m.__name__, 'exec'), m.__dict__)"])
+    bootstrap.append("m.main()")
+    return base64.b64encode(zlib.compress("\n".join(bootstrap).encode())) + b"\n"
+
+
+def key_digest(encoded):
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def replay_call(endpoint, keys, identifier, action, options):
+    with connect(endpoint) as client:
+        key = client.get_transport().get_remote_server_key()
+        if key_digest(key.get_base64()) not in keys:
+            raise RuntimeError("REPLAY_HOST_CHANGED")
+        return call(client, "replay-" + action, identifier, options, timeout=86400)
+
+
 def call(client, action, identifier, options=None, timeout=240):
     # Keep channel requests short. Send the worker itself through SSH stdin.
     command = "python3 -c " + shlex.quote(WORKER_BOOTSTRAP) + " " + action + " " + identifier
-    payload = WORKER_PAYLOAD + (json.dumps(options).encode() if options is not None else b"")
+    worker = replay_payload() if action.startswith("replay-") else WORKER_PAYLOAD
+    payload = worker + (json.dumps(options).encode() if options is not None else b"")
     try:
         stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
         compact = (os.environ.get("MIGRATION_SSH_PROXY_COMPACT_KEX") == "1"
@@ -202,7 +230,7 @@ def call(client, action, identifier, options=None, timeout=240):
         if not isinstance(code, str) or not code.replace("_", "").isalnum() or len(code) > 100:
             code = "REMOTE_ACTION_FAILED"
         raise RuntimeError(capacity_detail(code, result.get("capacity")))
-    if action != "status" and result.get("stage") in ("blocked", "busy"):
+    if action not in ("status", "replay-status", "replay-stop") and result.get("stage") in ("blocked", "busy"):
         raise RuntimeError(result.get("error", "REMOTE_JOB_BUSY"))
     return result
 

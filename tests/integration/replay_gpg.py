@@ -10,14 +10,16 @@ import tempfile
 import time
 import unittest
 
-from app import replay_crypto as crypto
+from unittest.mock import patch
+
+from app import replay_crypto as crypto, replay_worker, drive_worker as worker
 
 
 def archive_bytes(origin):
     content = b"replay file\n"
     manifest = {"job": origin, "folders": ["public_html"], "entries": [
-        {"path": "public_html", "type": "directory", "mode": 0o700},
-        {"path": "public_html/index.html", "type": "file", "mode": 0o600, "size": len(content),
+        {"path": "public_html", "type": "directory", "mode": 0o700, "mtime_ns": 1},
+        {"path": "public_html/index.html", "type": "file", "mode": 0o600, "size": len(content), "mtime_ns": 1,
          "sha256": hashlib.sha256(content).hexdigest()},
     ]}
     output = io.BytesIO()
@@ -88,6 +90,23 @@ class ReplayGpg(unittest.TestCase):
                                             (target, digest, misplaced), (target, digest, envelope[:80])):
             with self.assertRaisesRegex(RuntimeError, "REPLAY_ENVELOPE_INVALID"):
                 crypto.decrypt(path, origin.name, expected_hash, sealed)
+        for job, sealed in ((helper, None), (target, envelope)):
+            site = job.parent / "public_html"
+            site.mkdir(mode=0o700)
+            pin = dict(bytes=len(encrypted), sha256=digest, job=origin.name)
+            worker.atomic_json(job / "archive.json", pin)
+            worker.atomic_json(job / "replay.json", dict(origin=origin.name, attempt=job.name, generation=1))
+            binding = dict(archive=pin, folders=["public_html"], generation=1)
+            with patch.multiple(worker, JOB=job, HOME=job.parent, ARCHIVE_ID=origin.name), patch.object(worker, "require_capacity"):
+                result = replay_worker.run("stage", dict(binding=binding, envelope=sealed))
+                options = dict(result, binding=binding, mail=None, generation=1)
+                preview = replay_worker.run("preview", options)
+                self.assertEqual(preview["additions"], 1)
+                self.assertFalse((site / "index.html").exists())
+                published = replay_worker.run("publish", dict(options, digest=preview["digest"]))
+                self.assertTrue(published["verified"])
+                self.assertEqual((site / "index.html").read_bytes(), b"replay file\n")
+                self.assertTrue(replay_worker.cleanup()["cleaned"])
         for path in (helper, target, other, wrong_attempt):
             crypto.cleanup(path)
             self.assertFalse((path / "replay-gnupg").exists())
