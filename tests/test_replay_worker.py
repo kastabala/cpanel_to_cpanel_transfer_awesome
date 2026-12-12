@@ -1,3 +1,4 @@
+import json
 import fcntl
 import os
 import shutil
@@ -303,3 +304,12 @@ class ReplayWorkerTests(unittest.TestCase):
         (self.job / 'stop.requested').symlink_to(marker)
         with self.assertRaisesRegex(RuntimeError, 'UNSAFE_JOB_PATH'):
             self.dispatch('stop')
+
+    def test_inventory_pages_fit_the_ssh_response_limit(self):
+        entry = {'path': 'public_html/' + 'İ' * 500, 'size': 123, 'type': 'file'}
+        with patch.object(w, 'file_list', return_value={'entries': [entry] * 12000}):
+            first = self.dispatch('inventory', offset=0)
+            self.assertLess(len(json.dumps(first)), 32 * 1024 * 1024)
+            second = self.dispatch('inventory', offset=first['next_offset'])
+            self.assertEqual(len(first['entries']) + len(second['entries']), 12000)
+            self.assertIsNone(second['next_offset'])

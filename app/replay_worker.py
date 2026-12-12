@@ -74,10 +74,14 @@ def download(options):
     return {"downloaded": True}
 
 
-def plan(options):
-    if w.sha256(w.JOB / "manifest.json") != options["manifest_sha256"]:
+def verify_manifest(expected):
+    if w.sha256(w.JOB / "manifest.json") != expected:
         raise RuntimeError("REPLAY_MANIFEST_CHANGED")
     w.verify_staging()
+
+
+def plan(options):
+    verify_manifest(options["manifest_sha256"])
     return replay_preview.preview(w, dict(options["binding"], generation=options["generation"]), options["mail"])
 
 
@@ -175,19 +179,14 @@ def reconcile(options):
         return completed
     if receipt["manifest_sha256"] != options["manifest_sha256"]:
         raise RuntimeError("REPLAY_MANIFEST_CHANGED")
-    if w.sha256(w.JOB / "manifest.json") != options["manifest_sha256"]:
-        raise RuntimeError("REPLAY_MANIFEST_CHANGED")
-    w.verify_staging()
+    verify_manifest(options["manifest_sha256"])
     manifest = w.staged_manifest()
     boxes = w.mailbox_plan(manifest)
     quotas = read("mail-quota-adjustments.json", {})
     preserved = list(receipt["preserved"])
     for box in boxes:
         if box["email"] in quotas:
-            quota = w.target_path("etc/{}/quota".format(box["domain"]))
-            if w.mailbox_quotas(quota).get(box["user"]) != quotas[box["email"]]["target_quota_mib"] * w.MIB:
-                raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
-            preserved.append("mail/{}/{}/maildirsize".format(box["domain"], box["user"]))
+            preserved.append(w.verified_quota_path(box, quotas))
     w.verify_published(manifest, boxes, preserved, quotas)
     return verified_result(options, receipt)
 
@@ -235,7 +234,17 @@ def run(action, options):
         finally:
             crypto.cleanup(w.JOB)
     if action == "inventory":
-        return w.file_list({"inventory": True})
+        entries = w.file_list({"inventory": True})["entries"]
+        first = end = options.get("offset", 0)
+        remaining = 24 * w.MIB
+        while end < len(entries):
+            remaining -= len(json.dumps(entries[end])) + 2
+            if remaining < 0:
+                if end == first:
+                    raise RuntimeError("INVALID_INVENTORY_ENTRY")
+                break
+            end += 1
+        return {"entries": entries[first:end], "next_offset": end if end < len(entries) else None}
     if action == "preview":
         current = plan(options)
         current.pop("preserved", None)
@@ -249,9 +258,7 @@ def run(action, options):
 
 def review(receipt):
     """Compare the approved pre-write inventory with the live account under its lock."""
-    if w.sha256(w.JOB / "manifest.json") != receipt["manifest_sha256"]:
-        raise RuntimeError("REPLAY_MANIFEST_CHANGED")
-    w.verify_staging()
+    verify_manifest(receipt["manifest_sha256"])
     manifest = w.staged_manifest()
     boxes = w.mailbox_plan(manifest)
     initial = {item["email"]: item["exists"] for item in receipt["mailboxes"]}
@@ -295,16 +302,12 @@ def review(receipt):
             elif name == replay_preview.FORMAT and receipt["format_change"]:
                 counts["changed"] += 1
     if "mail" in manifest["folders"]:
-        # Include extra messages and changed maps even when folder totals match.
         for entry in w.snapshot(["mail"]):
             name = entry["path"]
             if name not in observed and name not in preserved and entry["type"] != "directory":
                 observed[name] = replay_preview._fingerprint(entry)
                 counts["changed"] += 1
-    digest = hashlib.sha256()
-    for part in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode([receipt, observed]):
-        digest.update(part.encode())
-    return {"review": counts, "review_digest": digest.hexdigest()}
+    return {"review": counts, "review_digest": replay_preview.evidence_digest([receipt, observed])}
 
 
 def status(running, marker):
@@ -325,8 +328,7 @@ def status(running, marker):
                     fcntl.flock(account, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     result.update(review(receipt))
             except Exception:
-                # Unavailable or incomplete evidence keeps the reservation open.
-                pass
+                return result
     return result
 
 
@@ -339,11 +341,9 @@ def dispatch(action, identifier, options):
     w.ARCHIVE_ID = origin
     w.private_directory(w.JOB.parent, create=True)
     w.private_directory(w.JOB, create=True)
-    # Serialize generation changes and stop signals without waiting for the
-    # long-running worker. A delayed stop must never cancel a new preparation.
-    guard = os.open(str(w.JOB), os.O_RDONLY | os.O_DIRECTORY)
+    generation_guard = os.open(str(w.JOB), os.O_RDONLY | os.O_DIRECTORY)
     try:
-        fcntl.flock(guard, fcntl.LOCK_EX)
+        fcntl.flock(generation_guard, fcntl.LOCK_EX)
         marker = read("replay.json")
         initial = action in ("original", "recipient")
         control = action in ("stop", "status", "cleanup")
@@ -358,9 +358,9 @@ def dispatch(action, identifier, options):
         stop = w.JOB / "stop.requested"
         if stop.is_symlink() or (w.JOB / "worker.lock").is_symlink():
             raise RuntimeError("UNSAFE_JOB_PATH")
-        with (w.JOB / "worker.lock").open("a") as lock:
+        with (w.JOB / "worker.lock").open("a") as worker_lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(worker_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if marker and marker["generation"] == generation and action in ("status", "stop"):
                     if action == "stop":
@@ -377,13 +377,13 @@ def dispatch(action, identifier, options):
                     stop.unlink()
             if control:
                 stop.touch(mode=0o600)
-            fcntl.flock(guard, fcntl.LOCK_UN)
+            fcntl.flock(generation_guard, fcntl.LOCK_UN)
             if action in ("status", "stop"):
                 return status(False, marker)
             if action == "cleanup":
                 result = cleanup()
                 w.atomic_json(w.JOB / "replay.json", dict(marker, cleaned=True))
-                return dict(result, absent=marker["absent"] if "absent" in marker else False)
+                return dict(result, absent=marker.get("absent", False))
             if action != "verify":
                 w.check_stop()
                 if marker.get("absent") or marker.get("cleaned") or marker.get("started"):
@@ -397,7 +397,7 @@ def dispatch(action, identifier, options):
                     return run(action, options)
             return run(action, options)
     finally:
-        os.close(guard)
+        os.close(generation_guard)
 
 
 def main():

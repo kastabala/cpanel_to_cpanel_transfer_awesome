@@ -254,14 +254,16 @@ def save_replay_credentials(job, endpoints):
         raise HTTPException(409, "Şifreli bağlantı deposu kullanılamıyor.") from None
 
 
-def reserve_replay(origin, original, target, request_id, **details):
+def reserve_replay(origin, original, target, request_id, history=None, **details):
     # Caller serializes admission and deletion with PROBE_LOCK.
-    for row in saved_jobs():
+    if history is None:
+        history = saved_jobs()
+    for row in history:
         if row.get("kind") == "replay" and row.get("request_id") == request_id:
             if row["origin_job_id"] != origin["id"] or account_info(row, "target") != endpoint_info(target):
                 raise HTTPException(409, "Bu istek başka bir aktarıma ait.")
             return read_record(row["id"])
-    admit_account(target)
+    admit_account(target, history=history)
     job = {key: origin[key] for key in ("source_host", "source_username", "source_port", "drive_backup_id",
            "drive_folder_id", "backup_name", "folders", "bytes", "files") if key in origin}
     for role, endpoint in (("original", original), ("target", target)):
@@ -586,9 +588,9 @@ def admit_target(body, identifier=None):
     admit_account(body.target, identifier)
 
 
-def admit_account(target, identifier=None):
+def admit_account(target, identifier=None, history=None):
     info = endpoint_info(target)
-    for previous in saved_jobs():
+    for previous in history if history is not None else saved_jobs():
         stages = REPLAY_RESERVED if previous.get("kind") else {
             "preparing", "prepared", "starting", "running", "start_interrupted", "files_complete"}
         if previous["id"] == identifier or previous["stage"] not in stages:
@@ -1078,10 +1080,6 @@ def cache_inventory(identifier, body, target_first=False):
             continue
     else:
         raise RuntimeError("Aktarım envanteri alınamadı.")
-    save_inventory(path, entries)
-
-
-def save_inventory(path, entries):
     with tempfile.NamedTemporaryFile(mode="w", dir=DATA, delete=False) as stream:
         temporary = Path(stream.name)
         try:

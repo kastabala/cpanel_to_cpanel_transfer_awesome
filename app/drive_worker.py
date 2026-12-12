@@ -1170,6 +1170,8 @@ def mailbox_plan(manifest):
 
 
 def native_mail_metadata(path, mailboxes):
+    if not path.startswith("etc/"):
+        return False
     parts = path.split("/")
     domains = {item["domain"] for item in mailboxes}
     return (len(parts) >= 3 and parts[0] == "etc" and parts[1] in domains
@@ -1371,6 +1373,19 @@ def private_recovery_directories(manifest):
     return folders
 
 
+def verified_quota_path(box, adjustments):
+    quota = target_path("etc/{}/quota".format(box["domain"]))
+    expected = adjustments[box["email"]]["target_quota_mib"] * MIB
+    if mailbox_quotas(quota).get(box["user"]) != expected:
+        raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
+    return "mail/{}/{}/maildirsize".format(box["domain"], box["user"])
+
+
+def require_publication_capacity(entries):
+    require_capacity(sum(e["size"] for e in entries if e["type"] == "file")
+                     + len(entries) * 4096 + 64 * MIB, len(entries) + 30)
+
+
 def publish(align_mail=False, preserved_paths=(), before_write=None, check_mail=None):
     recovered = False
     recovery_dirs = {}
@@ -1405,16 +1420,9 @@ def publish(align_mail=False, preserved_paths=(), before_write=None, check_mail=
     quota_receipt = JOB / "mail-quota-adjustments.json"
     quota_adjustments = json.loads(quota_receipt.read_text()) if quota_receipt.is_file() else {}
 
-    def preserve_adjusted_quota(box):
-        quota = target_path("etc/{}/quota".format(box["domain"]))
-        expected = quota_adjustments[box["email"]]["target_quota_mib"] * MIB
-        if mailbox_quotas(quota).get(box["user"]) != expected:
-            raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
-        preserved.append("mail/{}/{}/maildirsize".format(box["domain"], box["user"]))
-
     for box in boxes:
         if box["exists"] and box["email"] in quota_adjustments:
-            preserve_adjusted_quota(box)
+            preserved.append(verified_quota_path(box, quota_adjustments))
     plan = publication_plan(recovery_dirs, full_conflicts=recovered, preserved=preserved)
     if recovered and plan["conflict_count"]:
         preserved.extend(back_up_empty_mailbox_metadata(plan))
@@ -1442,8 +1450,7 @@ def publish(align_mail=False, preserved_paths=(), before_write=None, check_mail=
             selected_quotas[box["email"]] = max_mib
         else:
             selected_quotas[box["email"]] = requested_mib
-    require_capacity(sum(e["size"] for e in manifest["entries"] if e["type"] == "file") + len(manifest["entries"]) * 4096 + 64 * 1024 * 1024,
-                     len(manifest["entries"]) + 30)
+    require_publication_capacity(manifest["entries"])
     if before_write:
         before_write()
     if format_conflict:
@@ -1480,7 +1487,7 @@ def publish(align_mail=False, preserved_paths=(), before_write=None, check_mail=
         if check_mail:
             check_mail()
         if adjusted:
-            preserve_adjusted_quota(box)
+            preserved.append(verified_quota_path(box, quota_adjustments))
     generated_fingerprints = {}
     for entry in snapshot(manifest["folders"], hashes=False):
         if entry["path"] not in before and entry["type"] == "file":

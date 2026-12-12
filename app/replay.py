@@ -1,5 +1,9 @@
 """Panel-side orchestration. Persist decisions before sending any remote write."""
 import asyncio
+import json
+import os
+import tempfile
+from pathlib import Path
 import re
 
 from fastapi import HTTPException
@@ -101,12 +105,12 @@ def start(identifier, body):
     password = body.original_password or (body.target.password if body.target and not alternate else None)
     original = endpoint(first, password or (saved.target.password if saved else None))
     destination = body.target if alternate else original
-    existing = next((row for row in panel.saved_jobs() if row.get("request_id") == body.request_id), None)
+    history = panel.saved_jobs()
     pinned = {role: sorted(jobs.key_digest(k) for k in trusted) for role, trusted in
               (("original", keys[1]), ("target", keys[2] if alternate else keys[1]))}
-    job = panel.reserve_replay(origin, original, destination, body.request_id, alternate=alternate,
-                               keys=pinned, mail=historical_mail(origin))
-    if existing:
+    job = panel.reserve_replay(origin, original, destination, body.request_id, history=history,
+                               alternate=alternate, keys=pinned, mail=historical_mail(origin))
+    if any(row["id"] == job["id"] for row in history):
         return {"id": job["id"], "stage": job["stage"]}
     return launch(job, "prepare", {"original": original, "target": destination})
 
@@ -154,8 +158,8 @@ def launch(job, action, credentials):
     return {"id": identifier, "stage": job["stage"]}
 
 
-class Superseded(Exception):
-    """A stop request now owns the attempt."""
+class AttemptTaskSuperseded(Exception):
+    pass
 
 
 class Attempt:
@@ -166,7 +170,7 @@ class Attempt:
 
     def current(self):
         if tasks.get(self.identifier) is not asyncio.current_task():
-            raise Superseded()
+            raise AttemptTaskSuperseded()
 
     def save(self, **changes):
         self.current()
@@ -230,8 +234,7 @@ class Attempt:
         self.save(progress="Yedek hedefin özel dizininde açılıyor.")
         staged = await self.call("target", "stage", binding=binding, **options)
         self.save(manifest_sha256=staged["manifest_sha256"], progress="Hedef ve yedek karşılaştırılıyor.")
-        inventory = await self.call("target", "inventory")
-        panel.save_inventory(panel.job_path(self.identifier).with_suffix(".files"), inventory["entries"])
+        await self.inventory()
         preview = await self.call("target", "preview", **self.options())
         if not re.fullmatch("[0-9a-f]{64}", preview["digest"]):
             raise ValueError()
@@ -241,13 +244,38 @@ class Attempt:
         else:
             self.save(preview=preview, stage="awaiting_approval")
 
+    async def inventory(self):
+        path = panel.job_path(self.identifier).with_suffix(".files")
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+            try:
+                stream.write("[")
+                offset = 0
+                while True:
+                    page = await self.call("target", "inventory", offset=offset)
+                    entries = page["entries"]
+                    if offset and entries:
+                        stream.write(",")
+                    data = await asyncio.to_thread(json.dumps, entries)
+                    stream.write(data[1:-1])
+                    if page.get("next_offset") is None:
+                        break
+                    if not entries or page["next_offset"] != offset + len(entries):
+                        raise ValueError()
+                    offset = page["next_offset"]
+                stream.write("]")
+                stream.flush()
+                self.current()
+                os.replace(stream.name, path)
+            finally:
+                Path(stream.name).unlink(missing_ok=True)
+
     async def cleanup(self):
         clean = True
         for role in self.job["roles"]:
             try:
                 result = await self.call(role, "cleanup")
                 clean &= result.get("cleaned") is True
-            except Superseded:
+            except AttemptTaskSuperseded:
                 raise
             except Exception:
                 clean = False
@@ -276,7 +304,7 @@ class Attempt:
         for role in job["roles"]:
             try:
                 states[role] = await self.call(role, "stop" if stopping else "status")
-            except Superseded:
+            except AttemptTaskSuperseded:
                 raise
             except Exception:
                 states[role] = {}
@@ -328,14 +356,14 @@ class Attempt:
         try:
             try:
                 await self.execute(action)
-            except Superseded:
+            except AttemptTaskSuperseded:
                 return
             except Exception as error:
                 self.save(last_error=self.job.get("last_error") or message(error))
                 if isinstance(error, jobs.SSHConnectionError) and not self.job.get("binding") and action == "prepare":
                     self.save(roles=[])
                 await self.reconcile()
-        except Superseded:
+        except AttemptTaskSuperseded:
             return
         except Exception:
             self.save(stage="reconciling", partial=False, last_error="Sonuç kesinleşmedi. Yeniden bağlanın.")

@@ -205,8 +205,7 @@ def preview(w, binding, expected_mail):
         if box["exists"]:
             _check_native_identity(w, box)
     limit, selected = _quotas(w, manifest, boxes, expected)
-    w.require_capacity(sum(e["size"] for e in entries if e["type"] == "file")
-                       + len(entries) * 4096 + 64 * w.MIB, len(entries) + 30)
+    w.require_publication_capacity(entries)
     # A folder status query can create or refresh Dovecot files. Do it before
     # counting additions as well as before the full inventory.
     try:
@@ -230,7 +229,6 @@ def preview(w, binding, expected_mail):
         ignored.add(FORMAT)
     conflicts = [path for path in plan["conflicts"] if path not in ignored]
     identical = plan["identical"] + len(set(preserved).intersection(plan["conflicts"]))
-    # First-time transfers permit an appended log. Replay requires exact content.
     log = paths.get(w.APPEND_ONLY_LOG)
     if log and log[0] == "file" and w.APPEND_ONLY_LOG not in conflicts:
         source = next(entry for entry in entries if entry["path"] == w.APPEND_ONLY_LOG)
@@ -243,8 +241,12 @@ def preview(w, binding, expected_mail):
               "quotas": [email + " → " + (str(quota) + " MiB" if quota else "sınırsız")
                          for email, quota in sorted(selected.items())], "preserved": preserved}
     evidence = [binding, w.sha256(w.JOB / "manifest.json"), paths, expected, actual, limit, selected, result, conflicts]
+    result["digest"] = evidence_digest(evidence)
+    return result
+
+
+def evidence_digest(evidence):
     digest = hashlib.sha256()
     for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(evidence):
         digest.update(chunk.encode())
-    result["digest"] = digest.hexdigest()
-    return result
+    return digest.hexdigest()
