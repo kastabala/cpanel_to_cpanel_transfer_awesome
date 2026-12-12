@@ -96,6 +96,19 @@ SSH anahtarı veya Drive hazırlığı tamamlanmazsa aktarım yazma aşamasına 
 
 Sunucu adresleri hatırlanır. cPanel şifreleri tekrar deneme ve izleme için bu cihazda şifreli saklanır. Kayıt ve şifreleme anahtarı ayrı Docker birimlerindedir. Aktarım silinince bağlantı kaydı da silinir. Google bağlantısı uygulama yeniden başlatılınca tekrar kurulabilir veya teknik sayfada kayıtlı aktarımın hesap bilgileriyle geri alınabilir. Kaynak erişilemiyorsa aynı aktarımın eşleşen hedef hesabındaki bağlantı kaydı denenir.
 
+## Tamamlanmış bir aktarımı yedekten tekrarlama
+
+1. Geçmişte tamamlanan ilk aktarımda **Yedekten tekrar aktar** seçin. Yedeğin adını, Drive klasörünü, ilk aktarım tarihini, boyutunu ve klasörlerini kontrol edin. Panel eski yedeği kullanır. Kaynağa bağlanmaz ve sonradan değişen dosyaları kaynaktan almaz.
+2. İlk hedef varsayılan olarak seçilir. İlk hedefte özgün aktarım dizini ve GPG özel anahtarı durmalıdır. Kayıtlı şifre yoksa yalnızca gereken hedef şifresini girin. SSH kimliği güvenilir olmayan sunuculara veya ilk kaynak hesabına işlem yapılamaz.
+3. **Farklı hedef kullan** seçildiğinde iki hesabın da erişilebilir olması gerekir. İlk hedefte GPG `--show-only-session-key`, yeni hedefte `--override-session-key-fd` desteği aranır. İki hesap da şifreli arşivi Drive’dan indirir. İlk hedef yalnızca bu arşivin oturum anahtarını yeni hedefin geçici anahtarına şifreler. İlk özel anahtar ilk hedefte kalır.
+4. Hazırlığı yalnızca güvendiğiniz hesaplar için onaylayın. Kısa süreli `drive.file` erişimi uygulamanın diğer dosyalarını da kapsayabilir. Seçili hedef özel dizinde açılan verilere erişebilir. Panel Drive nesnelerini ve arşiv özetini doğrular, yedeği hazırlatır ve yeni bir geçmiş satırı açar. Hazırlık onayı yayına izin vermez.
+5. Yeni satırdan **Planı incele** seçin. Eklenecek ve korunacak dosyaları, posta kutularını, biçimi ve kotaları inceleyin. Yeni posta, kısmi posta deposu, farklı dosya veya belirsiz doğrulama tüm yayını engeller. Posta birleştirilmez. Engeli giderdikten sonra **Yeniden kontrol et** ile yeni bir plan hazırlayın. Hedefi değiştirmek için önce **Denemeyi durdur** seçin ve durduğunu doğruladıktan sonra ilk kayıttan yeni deneme açın.
+6. Hedefte posta teslimini ve diğer yazmaları durdurun ve yayın boyunca kapalı tutun. Panel dışarıdan yazmayı durduramaz. Bu koşulu sağlayamıyorsanız yayını onaylamayın. Onaydan sonra Drive sürümü ve hedef yeniden kontrol edilir. Değişiklik varsa plan geçersiz olur. Yayın eksikleri ekler ve sonucu ilk aktarımın posta karşılaştırmasıyla birlikte doğrular.
+
+Bağlantı koparsa denemede **Yeniden bağlan** seçin. Panel sonucu sorgular. Belirsiz sonuçta hedef ayrılmış kalır. **Sonucu doğrula** yarım yayını tekrarlamaz. Kısmi değişiklikler kesinleştikten sonra incelemeyi kapatırsanız deneme başarısız olarak kalır. Otomatik geri alma yapılmaz.
+
+Denemeye ait geçici kopyalar silinemediyse **Geçici kopyaları temizle** seçin. Temizlik sonucu aktarım sonucundan ayrıdır. Sonuçlanmış ve temizlenmiş bir denemeyi silmek ortak Drive yedeğini veya ilk kaydı etkilemez. Bağlı denemeler varken ilk kayıt silinemez. İlk kaydı sonradan silmek Drive yedeğini de çöp kutusuna taşır.
+
 ## Veri koruması ve sonuçlar
 
 - Gizli dosyalar envantere dahildir. Dosya izinleri korunur; kaynak UID/GID değerleri hedef hesaba körlemesine uygulanmaz.
@@ -125,7 +138,7 @@ Kota, izin veya veri güvenliği doğrulanamıyorsa hedefe yazılmaz. Dosyanın 
 
 Yerel `settings` adlı Compose volume'u adresleri, aktarım geçmişini, Drive klasör eşlemesini ve şifreli bağlantı kayıtlarını tutar. Şifreleme anahtarı ayrı `credential-key` volume'undadır. `docker compose down` bu birimleri korur. **`docker compose down -v` geçmişi, kayıtlı bağlantıları ve anahtarı siler.** Birimleri yedeklerken ayrı saklayın.
 
-Hosting tarafındaki `~/.cpanel-migration/<aktarim-kimligi>/` alanı geçici arşiv, doğrulama kayıtları, Drive erişim belirteci ve hedefte çözme anahtarı içerebilir. Otomatik temizleme yoktur. Kurtarma ihtiyacı kalmadığında yalnızca ilgili işi seçerek temizleme ve Google erişimini iptal etme operatörün sorumluluğundadır. Hedef çözme anahtarı kaybolursa Drive'daki şifreli arşiv tek başına yeterli değildir.
+Hosting tarafındaki `~/.cpanel-migration/<aktarim-kimligi>/` alanı geçici arşiv, doğrulama kayıtları, Drive erişim belirteci ve hedefte çözme anahtarı içerebilir. Geçici kopyaların temizlenmesi özgün anahtarı ve bütün işlem kayıtlarını kaldırmaz. Kurtarma ihtiyacı kalmadığında yalnızca ilgili işi seçerek temizleme ve Google erişimini iptal etme operatörün sorumluluğundadır. Hedef çözme anahtarı kaybolursa Drive'daki şifreli arşiv tek başına yeterli değildir.
 
 ## Geliştirme ve doğrulama
 
@@ -137,6 +150,13 @@ docker run --rm --network none -e DATA_DIR=/tmp/transfer-tests \
 ```
 
 Python testleri aktarım geçmişini, aynı kayıt üzerinden devam etmeyi, kapasite ve posta kontrollerini ve geçici kopyaların temizliğini sınar. Uzak bağlantılar testlerde taklit edilir.
+
+Gerçek GPG testi iki geçici hesapta yapay arşivi açar, yayınlar ve yanlış alıcıyı reddeder. Test imajı üretim imajından ayrıdır.
+
+```sh
+docker build -t cpanel-replay-gpg -f tests/Dockerfile.gpg .
+docker run --rm --network none -v "$PWD/app:/app/app:ro" -v "$PWD/tests:/tests:ro" cpanel-replay-gpg
+```
 
 Ön yüz testleri Node.js 22 ve Playwright Chromium ile gerçek arayüzü açar. API istekleri taklit edilir.
 
