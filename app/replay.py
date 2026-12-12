@@ -24,7 +24,8 @@ ACTIONS = {
 }
 ERRORS = {
     "REPLAY_ORIGINAL_KEY_UNAVAILABLE": "İlk hedefte geçerli özel anahtar bulunamadı.",
-    "JOB_DIRECTORY_NOT_FOUND": "İlk hedefte aktarım dizini bulunamadı.",
+    "JOB_DIRECTORY_NOT_FOUND": "İlk hedefe bağlanıldı ancak eski aktarım dizini bulunamadı. "
+                               "İlk hedefin sunucu yedeğinden özgün aktarım dizinini ve GPG anahtarını geri yükleyin.",
     "REPLAY_GPG_UNSUPPORTED": "Sunucudaki GPG farklı hesaba aktarımı desteklemiyor. İlk hesabı seçebilirsiniz.",
     "REPLAY_HOST_CHANGED": "SSH sunucu kimliği değişti. Güvenilen anahtarları kontrol edin.",
     "REPLAY_PLAN_CHANGED": "Önizlemeden sonra hedef değişti. Yayın başlamadı. Yeniden kontrol edin.",
@@ -101,11 +102,13 @@ def start(identifier, body):
         if info["username"] == source["username"] and trusted & keys[0]:
             raise HTTPException(409, "İlk kaynak hesap hedef olarak kullanılamaz.")
     alternate = first["username"] != target["username"] or not keys[1] & keys[2]
+    history = panel.saved_jobs()
     original = endpoint(first, body.original_password) if body.original_password else panel.saved_first_target(identifier, first)
+    if original is None:
+        original = panel.linked_first_target(origin, history)
     if original is None:
         original = endpoint(first, body.target.password if body.target and not alternate else None)
     destination = body.target if alternate else original
-    history = panel.saved_jobs()
     pinned = {role: sorted(jobs.key_digest(k) for k in trusted) for role, trusted in
               (("original", keys[1]), ("target", keys[2] if alternate else keys[1]))}
     job = panel.reserve_replay(origin, original, destination, body.request_id, history=history,

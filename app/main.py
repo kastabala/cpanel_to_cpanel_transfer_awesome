@@ -244,6 +244,34 @@ def saved_first_target(identifier, expected):
     return saved_endpoint(raw, "target", expected)
 
 
+def linked_first_target(origin, history):
+    # History is newest first. Never fall back past a rejected login.
+    expected = account_info(origin, "target")
+    keys = sorted(jobs.key_digest(key) for key in server_keys(expected))
+    if not keys:
+        return None
+    for row in history:
+        if row.get("origin_job_id") != origin["id"]:
+            continue
+        if not row["original_ready"]:
+            return None
+        if row["monitoring"] or any(row.get(k) != origin.get(k) for k in ("drive_folder_id", "drive_backup_id", "backup_name")):
+            continue
+        # A preview or a successful cleanup of the first host proves SSH login
+        # even when the original archive directory could not be opened.
+        cleaned = row.get("cleaned") and row["stage"] in ("blocked", "complete", "failed", "stopped")
+        if not cleaned and row["stage"] != "awaiting_approval":
+            continue
+        job = read_record(row["id"])
+        role = "original" if job.get("alternate") else "target"
+        if role not in job.get("roles", []) or job.get("keys", {}).get(role) != keys:
+            continue
+        endpoint = replay_credentials(job).get(role)
+        if endpoint and endpoint_info(endpoint) == expected:
+            return endpoint
+    return None
+
+
 def replay_credentials(job):
     raw = connection_store.read(job_path(job["id"]).with_suffix(".connection"), job["id"])
     result = {}
@@ -351,6 +379,7 @@ def saved_jobs():
             result.append(item)
         except (OSError, ValueError, KeyError, TypeError):
             raise HTTPException(409, "Aktarım geçmişi okunamıyor: " + path.name + ". Yeni aktarım başlatmadan önce kaydı kurtarın.")
+    result.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
     linked = {}
     for row in result:
         if row.get("origin_job_id"):
@@ -358,7 +387,9 @@ def saved_jobs():
     for row in result:
         if row["id"] in linked:
             row["replay_ids"] = linked[row["id"]]
-    return sorted(result, key=lambda item: item.get("created_at") or 0, reverse=True)
+            if row.get("original_ready") is False and not row.get("kind"):
+                row["original_ready"] = linked_first_target(row, result) is not None
+    return result
 
 
 class ReplayRequest(BaseModel):

@@ -241,6 +241,53 @@ class ReplayTests(unittest.TestCase):
         self.assertTrue(self.action('stop', ready, original_password='private-second')['cleaned'])
         self.assertFalse(main.job_path(self.id).with_suffix('.connection').exists())
 
+    def test_missing_first_password_reused_only_after_verified_linked_login(self):
+        self.api()
+        path = main.job_path(self.id).with_suffix('.connection')
+        path.unlink()
+        ready = self.prepare(original_password='private-first',
+                             target=dict(host='other.test', username='to', password='private-other'))
+        self.assertEqual(ready['stage'], 'awaiting_approval')
+        self.assertTrue(self.action('stop', ready)['cleaned'])
+        self.assertFalse(path.exists())
+        self.assertEqual(main.read_record(self.id), self.origin)
+        history = main.saved_jobs()
+        self.assertTrue(next(row for row in history if row['id'] == self.id)['original_ready'])
+        self.assertNotIn('private-', json.dumps(history))
+        self.assertNotIn('private-', main.job_path(self.child).with_suffix('.connection').read_text())
+        with patch.object(main, 'server_keys', return_value={'changed'}):
+            self.assertFalse(next(row for row in main.saved_jobs() if row['id'] == self.id)['original_ready'])
+            self.post(self.id+'/replay', 409, confirmed=True, request_id='b'*32)
+        self.child = self.post(self.id+'/replay', confirmed=True, request_id='b'*32)['id']
+        self.assertEqual(self.wait()['stage'], 'awaiting_approval')
+        creds = main.replay_credentials(main.read_record(self.child))
+        self.assertEqual(creds['original'].password.get_secret_value(), 'private-first')
+        self.assertEqual(creds['target'], creds['original'])
+
+    def test_unverified_attempt_is_not_a_source_of_credentials(self):
+        self.api()
+        main.job_path(self.id).with_suffix('.connection').unlink()
+        denied = main.jobs.SSHConnectionError(self.body.target, main.paramiko.AuthenticationException())
+        with patch.object(main.jobs, 'replay_call', side_effect=denied):
+            self.prepare(original_password='private-unverified')
+        self.assertFalse(next(row for row in main.saved_jobs() if row['id'] == self.id)['original_ready'])
+        self.post(self.id+'/replay', 409, confirmed=True, request_id='b'*32)
+
+    def test_missing_original_directory_does_not_require_password_again(self):
+        self.api()
+        main.job_path(self.id).with_suffix('.connection').unlink()
+        self.errors['original'] = 'JOB_DIRECTORY_NOT_FOUND'
+        blocked = self.prepare(original_password='private-first')
+        self.assertEqual(blocked['stage'], 'blocked')
+        self.assertTrue(blocked['cleaned'])
+        self.assertTrue(next(row for row in main.saved_jobs() if row['id'] == self.id)['original_ready'])
+        other = dict(self.origin, id='1'*24)
+        main.persist_job(other)
+        self.assertFalse(next(row for row in main.saved_jobs() if row['id'] == other['id'])['original_ready'])
+        self.errors.clear()
+        self.child = self.post(self.id+'/replay', confirmed=True, request_id='b'*32)['id']
+        self.assertEqual(self.wait()['stage'], 'awaiting_approval')
+
     def test_historical_mail_must_be_complete_and_consistent(self):
         self.api()
         self.origin['folders'] = ['mail', 'etc']
