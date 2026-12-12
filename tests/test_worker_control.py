@@ -13,6 +13,71 @@ from app import drive_worker, jobs
 
 
 class WorkerControlTests(unittest.TestCase):
+    def test_stage_accepts_a_manifest_larger_than_the_old_32_mib_limit(self):
+        with TemporaryDirectory() as directory:
+            job = Path(directory)
+            encrypted = job / "payload.tar.gpg"
+            encrypted.write_bytes(b"encrypted archive")
+            (job / "archive.json").write_text(json.dumps({
+                "bytes": encrypted.stat().st_size, "sha256": drive_worker.sha256(encrypted),
+            }))
+            entry = {"path": "public_html", "type": "directory", "mode": 0o700, "mtime_ns": 0}
+            manifest = json.dumps({"job": job.name, "folders": ["public_html"], "entries": [entry]}).encode()
+            manifest = manifest.ljust(33 * 1024 * 1024, b" ")
+            archive = io.BytesIO()
+            with tarfile.open(fileobj=archive, mode="w") as output:
+                first = tarfile.TarInfo("migration-manifest.json")
+                first.size = len(manifest)
+                output.addfile(first, io.BytesIO(manifest))
+                root = tarfile.TarInfo("public_html")
+                root.type, root.mode = tarfile.DIRTYPE, 0o700
+                output.addfile(root)
+            archive.seek(0)
+            process = MagicMock(stdout=archive)
+            process.wait.return_value = 0
+            with patch.object(drive_worker, "JOB", job), patch.object(drive_worker, "require_capacity"), \
+                    patch.object(drive_worker.subprocess, "Popen", return_value=process):
+                self.assertEqual(drive_worker.stage_archive()["stage"], "staged_verified")
+            self.assertTrue((job / "staging" / "public_html").is_dir())
+
+    def test_permission_retry_requires_an_unwritten_source_archive(self):
+        with TemporaryDirectory() as directory:
+            job = Path(directory)
+            status_path = job / "status.json"
+            previous = {"stage": "blocked", "error": "PermissionError"}
+            status_path.write_text(json.dumps(previous))
+            with patch.object(drive_worker, "JOB", job), patch.object(drive_worker, "install_worker") as install:
+                manifest = job / "manifest.json"
+                manifest.touch()
+                with self.assertRaisesRegex(RuntimeError, "UNSAFE_ARCHIVE_RETRY"):
+                    drive_worker.reset_archive_retry({"side": "source", "worker_code": "test worker"})
+                install.assert_not_called()
+                self.assertEqual(json.loads(status_path.read_text()), previous)
+                manifest.unlink()
+                self.assertEqual(
+                    drive_worker.reset_archive_retry({"side": "source", "worker_code": "test worker"})["stage"],
+                    "prepared",
+                )
+                install.assert_called_once_with("test worker")
+
+    def test_target_manifest_retry_requires_downloaded_archive_and_no_staging(self):
+        with TemporaryDirectory() as directory:
+            job = Path(directory)
+            (job / "status.json").write_text(json.dumps({"stage": "blocked", "error": "INVALID_ARCHIVE_MANIFEST"}))
+            options = {"side": "target", "worker_code": "test worker"}
+            with patch.object(drive_worker, "JOB", job), patch.object(drive_worker, "install_worker") as install:
+                with self.assertRaisesRegex(RuntimeError, "UNSAFE_ARCHIVE_RETRY"):
+                    drive_worker.reset_archive_retry(options)
+                (job / "archive.json").touch()
+                (job / "payload.tar.gpg").touch()
+                (job / "staging").mkdir()
+                with self.assertRaisesRegex(RuntimeError, "TARGET_ALREADY_STAGED"):
+                    drive_worker.reset_archive_retry(options)
+                install.assert_not_called()
+                (job / "staging").rmdir()
+                self.assertEqual(drive_worker.reset_archive_retry(options)["stage"], "prepared")
+                install.assert_called_once_with("test worker")
+
     def test_cleanup_keeps_published_files_and_requires_verified_drive_archive(self):
         with TemporaryDirectory() as directory:
             home = Path(directory)
