@@ -1,6 +1,7 @@
 """Runs on a hosting account. File data never passes through the control panel."""
-import hashlib
+import errno
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -18,6 +19,7 @@ import configparser
 
 
 ROOTS = ("public_html", "etc", "mail")
+APPEND_ONLY_LOG = "public_html/error_log"
 MIB = 1024 ** 2
 HOME = Path(os.path.expanduser("~")).resolve()
 JOB = None
@@ -104,7 +106,7 @@ def private_directory(path, create=False):
         raise RuntimeError("JOB_DIRECTORY_NOT_FOUND")
 
 
-def snapshot(roots, hashes=True, on_file=None):
+def snapshot(roots, hashes=True, on_file=None, allow_log_growth=False):
     entries = []
     seen = set()
     for root in roots:
@@ -134,7 +136,10 @@ def snapshot(roots, hashes=True, on_file=None):
                     entry["type"] = "directory"
                 elif stat.S_ISREG(attr.st_mode):
                     entry["type"] = "file"
-                    if hashes:
+                    if hashes and allow_log_growth and relative == APPEND_ONLY_LOG:
+                        entry["source_identity"] = (attr.st_dev, attr.st_ino)
+                        entry["sha256"] = read_archive_log(path, entry)
+                    elif hashes:
                         entry["sha256"] = sha256(path)
                         after = path.lstat()
                         if (after.st_size, after.st_mtime_ns, after.st_ino) != (attr.st_size, attr.st_mtime_ns, attr.st_ino):
@@ -577,8 +582,65 @@ def archive():
 
 def archive_snapshot(roots, **options):
     try:
-        return snapshot(roots, **options)
+        return snapshot(roots, allow_log_growth=True, **options)
     except FileNotFoundError:
+        raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
+
+
+class ArchiveLogReader:
+    def __init__(self, stream, size):
+        self.stream = stream
+        self.remaining = size
+        self.digest = hashlib.sha256()
+
+    def read(self, size):
+        block = self.stream.read(min(size, self.remaining))
+        self.remaining -= len(block)
+        self.digest.update(block)
+        return block
+
+
+def read_archive_log(path, entry, consume=None):
+    def check_log(attr):
+        if (not stat.S_ISREG(attr.st_mode) or (attr.st_dev, attr.st_ino) != entry["source_identity"]
+                or stat.S_IMODE(attr.st_mode) != entry["mode"] or attr.st_size < entry["size"]
+                or (attr.st_size == entry["size"] and attr.st_mtime_ns != entry["mtime_ns"])):
+            raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+
+    try:
+        check_log(path.lstat())
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
+            check_log(os.fstat(stream.fileno()))
+            reader = ArchiveLogReader(stream, entry["size"])
+            if consume is None:
+                while reader.read(MIB):
+                    check_stop()
+            else:
+                consume(reader)
+            check_log(os.fstat(stream.fileno()))
+            check_log(path.lstat())
+    except OSError as error:
+        if error.errno in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR) or str(error) == "unexpected end of data":
+            raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE") from error
+        raise
+    digest = reader.digest.hexdigest()
+    if reader.remaining or ("sha256" in entry and digest != entry["sha256"]):
+        raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+    return digest
+
+
+def verify_archive_source(roots, entries):
+    current = archive_snapshot(roots, hashes=False)
+    log = next((entry for entry in entries if "source_identity" in entry), None)
+    if log is not None:
+        try:
+            read_archive_log(HOME / APPEND_ONLY_LOG, log)
+        except RuntimeError as error:
+            if str(error) != "SOURCE_CHANGED_DURING_ARCHIVE":
+                raise
+            raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED") from error
+        current = [log if entry["path"] == APPEND_ONLY_LOG else entry for entry in current]
+    if metadata(current) != metadata(entries):
         raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
 
 
@@ -607,17 +669,26 @@ def write_tar(output, entries, manifest, compressed, on_file=None):
             check_stop()
             path = HOME / entry["path"]
             try:
-                if entry["type"] == "directory":
+                if "source_identity" in entry:
+                    info = archive_file.gettarinfo(str(path), arcname=entry["path"])
+                    if info is None or not info.isfile():
+                        raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+                    info.size = entry["size"]
+                    info.mtime = entry["mtime"]
+                    info.mode = entry["mode"]
+                    read_archive_log(path, entry, lambda reader: archive_file.addfile(info, reader))
+                elif entry["type"] == "directory":
                     directory = archive_file.gettarinfo(str(path), arcname=entry["path"])
                     if directory is None or not directory.isdir() or stat.S_IMODE(directory.mode) != entry["mode"]:
                         raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
                     directory.mtime = entry["mtime"]
                     archive_file.addfile(directory)
                     continue
-                current = path.lstat()
-                if (current.st_size, current.st_mtime_ns, stat.S_IMODE(current.st_mode)) != (entry["size"], entry["mtime_ns"], entry["mode"]):
-                    raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
-                archive_file.add(str(path), arcname=entry["path"], recursive=False)
+                else:
+                    current = path.lstat()
+                    if (current.st_size, current.st_mtime_ns, stat.S_IMODE(current.st_mode)) != (entry["size"], entry["mtime_ns"], entry["mode"]):
+                        raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
+                    archive_file.add(str(path), arcname=entry["path"], recursive=False)
             except FileNotFoundError:
                 raise RuntimeError("SOURCE_CHANGED_DURING_ARCHIVE")
             except OSError as error:
@@ -640,6 +711,20 @@ def compressed_archive_space(roots, entries, manifest=None):
 def archive_once():
     selection = json.loads((JOB / "selection.json").read_text())
     roots = selection["folders"]
+    if (JOB / "payload.tar.gpg").exists():
+        raise RuntimeError("ARCHIVE_ALREADY_EXISTS")
+    quota_policy = selection.get("mail_quota_policy")
+    measured_usage = {}
+
+    def measure_usage(address):
+        measured_usage[address] = source_mailbox_usage(address)
+        return measured_usage[address]
+
+    def recorded_usage(address):
+        if address not in measured_usage:
+            raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
+        return measured_usage[address]
+
     files_hashed = 0
     last_report = time.monotonic()
     state("hashing", files_done=0)
@@ -653,15 +738,23 @@ def archive_once():
             state("hashing", files_done=files_hashed)
             last_report = now
 
-    entries = archive_snapshot(roots, on_file=report_hash)
+    try:
+        if quota_policy:
+            # cPanel's mailbox status call can update Dovecot indexes.
+            mail_roots = [root for root in roots if root in ("etc", "mail")]
+            source_mail_quota_adjustments(archive_snapshot(mail_roots, hashes=False), quota_policy, measure_usage)
+        entries = archive_snapshot(roots, on_file=report_hash)
+        adjustments = source_mail_quota_adjustments(entries, quota_policy, recorded_usage) if quota_policy else None
+    except FileNotFoundError as error:
+        raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED") from error
     total = sum(e["size"] for e in entries if e["type"] == "file")
-    if (JOB / "payload.tar.gpg").exists():
-        raise RuntimeError("ARCHIVE_ALREADY_EXISTS")
     compressed = selection.get("compressed") is True
     limit = None
-    manifest = {"job": JOB.name, "folders": roots, "entries": entries}
-    if selection.get("mail_quota_policy"):
-        manifest["mail_quota_adjustments"] = source_mail_quota_adjustments(entries, selection["mail_quota_policy"])
+    manifest_entries = [{key: value for key, value in entry.items() if key != "source_identity"}
+                        if "source_identity" in entry else entry for entry in entries]
+    manifest = {"job": JOB.name, "folders": roots, "entries": manifest_entries}
+    if adjustments is not None:
+        manifest["mail_quota_adjustments"] = adjustments
     encoded_manifest = json.dumps(manifest).encode()
     try:
         if compressed:
@@ -698,8 +791,7 @@ def archive_once():
         process.stdin.close()
         if process.wait(timeout=120):
             raise RuntimeError("ENCRYPTION_FAILED")
-        if metadata(archive_snapshot(roots, hashes=False)) != metadata(entries):
-            raise RuntimeError("SOURCE_CHANGED_RESCAN_REQUIRED")
+        verify_archive_source(roots, entries)
         final = JOB / "payload.tar.gpg"
         os.replace(str(partial), str(final))
         digest = sha256(final)
@@ -871,7 +963,20 @@ def mailbox_quotas(path):
     return quotas
 
 
-def source_mail_quota_adjustments(entries, policy):
+def source_mailbox_usage(address):
+    try:
+        folders = cpanel_api("Mailboxes", "get_mailbox_status_list", ("account=" + address,))
+        if not folders:
+            raise ValueError()
+        sizes = [int(folder["vsize"]) for folder in folders]
+        if any(size < 0 for size in sizes):
+            raise ValueError()
+    except (RuntimeError, OSError, subprocess.TimeoutExpired, TypeError, ValueError, KeyError):
+        raise RuntimeError("SOURCE_MAILBOX_USAGE_NOT_VERIFIED")
+    return sum(sizes)
+
+
+def source_mail_quota_adjustments(entries, policy, mailbox_usage=source_mailbox_usage):
     limit_mib = policy["limit_mib"]
     existing = set(policy["existing"])
     files = {entry["path"]: entry for entry in entries if entry["type"] == "file"}
@@ -902,16 +1007,7 @@ def source_mail_quota_adjustments(entries, policy):
                 continue
             if "mail/" + domain + "/" + user not in directories:
                 raise RuntimeError("SOURCE_MAILBOX_USAGE_NOT_VERIFIED")
-            try:
-                folders = cpanel_api("Mailboxes", "get_mailbox_status_list", ("account=" + address,))
-                if not folders:
-                    raise ValueError()
-                sizes = [int(folder["vsize"]) for folder in folders]
-                if any(size < 0 for size in sizes):
-                    raise ValueError()
-            except (RuntimeError, OSError, subprocess.TimeoutExpired, TypeError, ValueError, KeyError):
-                raise RuntimeError("SOURCE_MAILBOX_USAGE_NOT_VERIFIED")
-            used = max(sum(sizes), physical.get("mail/" + domain + "/" + user, 0) + shared_storage)
+            used = max(mailbox_usage(address), physical.get("mail/" + domain + "/" + user, 0) + shared_storage)
             if used >= limit_mib * MIB:
                 raise RuntimeError("TARGET_MAILBOX_DATA_EXCEEDS_QUOTA")
             adjustments[address] = {"source_quota_bytes": quota, "used_bytes": used, "target_quota_mib": limit_mib}
@@ -1125,7 +1221,7 @@ def approve_mail_format(options):
 
 
 def published_log_matches(path, entry):
-    if entry["path"] != "public_html/error_log" or entry["type"] != "file" or path.is_symlink() or not path.is_file():
+    if entry["path"] != APPEND_ONLY_LOG or entry["type"] != "file" or path.is_symlink() or not path.is_file():
         return False
     if stat.S_IMODE(path.stat().st_mode) != entry["mode"] or path.stat().st_size <= entry["size"]:
         return False
