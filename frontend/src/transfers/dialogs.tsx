@@ -130,10 +130,10 @@ export function TransferAlert({ dialog: { type, pointer, record }, onClose, onRe
     <AlertDialog open onOpenChange={open => { if (!open && !submitting.current) onClose() }}>
       <AlertDialogContent id={deleting ? "delete-dialog" : "resume-dialog"} data-panel-motion={pointer ? "pointer" : "instant"} initialFocus={() => cancel.current} finalFocus="none">
         <AlertDialogHeader>
-          <AlertDialogTitle>{deleting ? "Aktarımı sil" : "Yedekten devam et"}</AlertDialogTitle>
+          <AlertDialogTitle>{deleting ? record.kind === "replay" ? "Denemeyi sil" : "Aktarımı sil" : "Yedekten devam et"}</AlertDialogTitle>
           <AlertDialogDescription id={deleting ? "delete-description" : undefined} className="break-text">
             {deleting && record.kind === "replay" ? (
-              <>Yalnızca {account("target")} için bu denemenin kaydı silinecek. İlk aktarım ve ortak Drive yedeği korunacak.</>
+              <>{account("target")} için {record.created_at ? new Date(record.created_at * 1000).toLocaleString("tr-TR") + " tarihinde başlatılan" : "seçilen"} deneme ve kayıtlı bağlantısı silinecek. İlk aktarım ve ortak Drive yedeği korunacak.</>
             ) : deleting ? (
               <>{account("source")} → {account("target")} aktarım kaydı silinecek.
                 {(record.drive_folder_id || record.drive_backup_id) && " Varsa ilgili Drive yedeği Çöp Kutusu’na taşınacak."}</>
@@ -149,7 +149,8 @@ export function TransferAlert({ dialog: { type, pointer, record }, onClose, onRe
           {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
           <AlertDialogFooter>
             <AlertDialogCancel ref={cancel} disabled={busy}>İptal</AlertDialogCancel>
-            <AlertDialogAction type="submit" variant={deleting ? "destructive" : "default"} disabled={busy}>
+            <AlertDialogAction type="submit" variant={deleting ? "destructive" : "default"} disabled={busy}
+              data-agent-confirm={deleting ? "Sil · " + account("target") : undefined}>
               {busy && <Spinner aria-hidden="true" data-icon="inline-start" />}{busy ? "Siliniyor…" : deleting ? "Sil" : "Devam et"}
             </AlertDialogAction>
           </AlertDialogFooter>

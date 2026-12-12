@@ -288,6 +288,30 @@ class ReplayTests(unittest.TestCase):
         self.child = self.post(self.id+'/replay', confirmed=True, request_id='b'*32)['id']
         self.assertEqual(self.wait()['stage'], 'awaiting_approval')
 
+    def test_delete_blocked_attempt_requires_cleanup_and_keeps_shared_backup(self):
+        self.api()
+        self.errors['original'] = 'JOB_DIRECTORY_NOT_FOUND'
+        self.errors['cleanup'] = 'CLEANUP_FAILED'
+        blocked = self.prepare()
+        self.assertEqual(blocked['stage'], 'blocked')
+        self.assertFalse(blocked['cleaned'])
+
+        def delete(identifier):
+            return self.client.request('DELETE', '/api/jobs/'+identifier, headers=self.headers,
+                                       json={'confirmed': True}).status_code
+
+        with patch.object(main, 'trash_transfer_backup', new=AsyncMock()) as trash:
+            self.assertEqual(delete(self.child), 409)
+            del self.errors['cleanup']
+            ready = self.action('recheck', blocked, confirmed=True)
+            self.assertEqual(ready['stage'], 'blocked')
+            self.assertTrue(ready['cleaned'])
+            self.assertEqual(delete(self.id), 409)
+            self.assertEqual(delete(self.child), 200)
+            trash.assert_not_called()
+        self.assertEqual(main.read_record(self.id), self.origin)
+        self.assertNotIn('replay_ids', main.saved_jobs()[0])
+
     def test_historical_mail_must_be_complete_and_consistent(self):
         self.api()
         self.origin['folders'] = ['mail', 'etc']

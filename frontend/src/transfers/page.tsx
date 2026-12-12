@@ -55,7 +55,9 @@ export function TransfersPage() {
       }
       previousStages.current = new Map(jobs.map(job => [job.id, job.stage]))
       setRecords(jobs)
-      const count = jobs.length ? jobs.length + " aktarım kayıtlı." : "Henüz aktarım yok."
+      const attempts = jobs.filter(job => job.kind === "replay").length
+      const count = attempts ? `${jobs.length - attempts} aktarım · ${attempts} tekrar denemesi.`
+        : jobs.length ? jobs.length + " aktarım kayıtlı." : "Henüz aktarım yok."
       setStatus(count + " Otomatik güncelleniyor · Son güncelleme: " + new Date().toLocaleTimeString("tr-TR"))
     }).catch(error => {
       if (!offline.current) toast.warning("Canlı durum alınamıyor.", { description: "Aktarım sunucuda devam ediyor olabilir." })

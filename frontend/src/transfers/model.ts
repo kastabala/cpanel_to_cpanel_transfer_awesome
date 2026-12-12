@@ -148,7 +148,8 @@ export function replayActions(record: Transfer): ReplayAction[] {
   } else if (!monitoring) {
     if (stage === "blocked" || stage === "awaiting_approval") {
       if (record.preview) actions.push("approve")
-      actions.push("recheck", "stop")
+      actions.push("recheck")
+      if (stage !== "blocked" || !record.cleaned) actions.push("stop")
     } else if (stage === "verification_required") {
       actions.push("verify")
       if (record.partial) actions.push("close")

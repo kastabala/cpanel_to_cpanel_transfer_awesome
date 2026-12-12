@@ -527,6 +527,48 @@ test('another target requires fresh consent and only the missing credentials', a
   assert.doesNotMatch(await page.content(), /first-secret|second-secret/);
 });
 
+for (const width of [375, 1280]) {
+  test(`grouped attempts allow deleting a cleaned blocked replay without trashing the backup at ${width}px`, async t => {
+    const calls = [];
+    const blocked = { ...attempt, stage: 'blocked', preview: undefined, cleaned: true,
+      last_error: 'İlk hedefte aktarım dizini bulunamadı.' };
+    const older = { ...attempt, stage: 'stopped', cleaned: true, id: '3'.repeat(24), target_username: 'older' };
+    const other = { ...backup, id: '4'.repeat(24), target_username: 'unrelated' };
+    const page = await panel(t, (path, request) => {
+      if (path === '/api/jobs') return reply(calls.length
+        ? [other, older, { ...backup, replay_ids: [older.id] }]
+        : [blocked, other, older, { ...backup, replay_ids: [blocked.id, older.id] }]);
+      if (request.method() !== 'GET') calls.push([request.method(), path, request.postDataJSON()]);
+    });
+    page.setDefaultTimeout(4000);
+    await page.setViewportSize({ width, height: 850 });
+    const group = button(page, 'Tekrar aktarımlar (2)');
+    const child = page.locator('#job-' + blocked.id);
+    assert.deepEqual(await history(page).locator('[id^=job-]').evaluateAll(nodes => nodes.map(n => n.id)),
+      [backup, blocked, older, other].map(job => 'job-' + job.id));
+    assert.equal(await button(page, 'İlk aktarımı sil').isDisabled(), true);
+    assert.equal(await history(page).getByRole('link', { name: 'Drive’da aç' }).count(), 2);
+    assert.match(await child.innerText(), /Yayın engellendi.*İlk hedefte aktarım dizini bulunamadı/s);
+    assert.equal(await child.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth), true);
+    await group.press('Enter');
+    await child.waitFor({ state: 'hidden' });
+    await poll(page);
+    assert.equal(await group.getAttribute('aria-expanded'), 'false');
+    await group.press('Space');
+    await button(child, 'Sil').press('Enter');
+    const dialog = page.getByRole('alertdialog', { name: 'Denemeyi sil' });
+    await dialog.getByText(/ortak Drive yedeği korunacak/).waitFor();
+    await button(dialog, 'İptal').click();
+    assert.deepEqual(calls, []);
+    await button(child, 'Sil').click();
+    await button(dialog, 'Sil').click();
+    await button(page, 'Tekrar aktarımlar (1)').waitFor();
+    assert.deepEqual(calls, [['DELETE', '/api/jobs/' + blocked.id, { confirmed: true }]]);
+    await history(page).getByText(/older@/).waitFor();
+    assert.equal(await button(page, 'İlk aktarımı sil').isDisabled(), true);
+  });
+}
+
 test('a stale plan and new mail prevent approval, cancellation leaves the linked backup intact', async t => {
   const calls = [];
   let job = attempt;
@@ -543,7 +585,8 @@ test('a stale plan and new mail prevent approval, cancellation leaves the linked
     }
   });
   page.setDefaultTimeout(4000);
-  assert.equal(await button(page, 'Sil').count(), 0);
+  assert.equal(await button(page, 'Sil').isDisabled(), true);
+  await history(page).getByText('Silmek için önce denemeyi durdurun.').waitFor();
   assert.equal(await button(page, 'Yedekten tekrar aktar').count(), 1);
   await button(page, 'Planı incele').click();
   const dialog = page.getByRole('dialog');
@@ -621,10 +664,12 @@ test('alternate replay rechecks only its fixed target, recovers, reviews and cle
   await dialog.getByRole('checkbox', { name: /Kısmi sonucu/ }).press('Space');
   await close.click();
   await history(page).getByText('Başarısız', { exact: true }).waitFor();
-  assert.equal(await button(page, 'Sil').count(), 0);
+  assert.equal(await button(page, 'Sil').isDisabled(), true);
+  await history(page).getByText('Önce geçici kopyaları temizleyin.').waitFor();
   await button(page, 'Geçici kopyaları temizle').click();
   await button(dialog, 'Kopyaları temizle').click();
-  await button(page, 'Sil').waitFor();
+  await history(page).getByText('Önce geçici kopyaları temizleyin.').waitFor({ state: 'hidden' });
+  assert.equal(await button(page, 'Sil').isEnabled(), true);
   assert.deepEqual(calls, [
     ['recheck', { version: 2, confirmed: true, target_password: 'replacement' }],
     ['reconnect', { version: 3 }], ['verify', { version: 4 }],
