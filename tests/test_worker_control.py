@@ -211,6 +211,73 @@ class WorkerControlTests(unittest.TestCase):
                 drive_worker.archive()
         self.assertEqual(attempt.call_count, 3)
 
+    def test_archive_keeps_verified_error_log_prefix_when_log_grows(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / "public_html"
+            root.mkdir()
+            log = root / "error_log"
+            log.write_bytes(b"initial\n")
+            with patch.object(drive_worker, "HOME", home), patch.object(drive_worker, "JOB", home / "job"):
+                entries = drive_worker.archive_snapshot(["public_html"])
+                with log.open("ab") as stream:
+                    stream.write(b"later\n")
+                for compressed in (False, True):
+                    with self.subTest(compressed=compressed):
+                        payload = io.BytesIO()
+                        drive_worker.write_tar(payload, entries, b"{}", compressed)
+                        drive_worker.verify_archive_source(["public_html"], entries)
+                        payload.seek(0)
+                        with tarfile.open(fileobj=payload) as archive:
+                            self.assertEqual(archive.extractfile("public_html/error_log").read(), b"initial\n")
+                log.write_bytes(b"changed\nlater\n")
+                with self.assertRaisesRegex(RuntimeError, "SOURCE_CHANGED_DURING_ARCHIVE"):
+                    drive_worker.write_tar(io.BytesIO(), entries, b"{}", False)
+                with self.assertRaisesRegex(RuntimeError, "SOURCE_CHANGED_RESCAN_REQUIRED"):
+                    drive_worker.verify_archive_source(["public_html"], entries)
+                replacement = root / "replacement"
+                replacement.write_bytes(b"initial\nlater\n")
+                replacement.replace(log)
+                with self.assertRaisesRegex(RuntimeError, "SOURCE_CHANGED_DURING_ARCHIVE"):
+                    drive_worker.write_tar(io.BytesIO(), entries, b"{}", False)
+
+    def test_archive_captures_mail_index_after_quota_query_updates_it(self):
+        with TemporaryDirectory() as directory:
+            home = Path(directory)
+            metadata = home / "etc/example.com"
+            mailbox = home / "mail/example.com/info"
+            job = home / "job"
+            metadata.mkdir(parents=True)
+            mailbox.mkdir(parents=True)
+            job.mkdir()
+            (metadata / "passwd").write_text("info:x\n")
+            (metadata / "quota").write_text("info:2097152\n")
+            log = mailbox / "dovecot.list.index.log"
+            log.write_bytes(b"original")
+            (job / "selection.json").write_text(json.dumps({
+                "folders": ["etc", "mail"], "mail_quota_policy": {"limit_mib": 1, "existing": []},
+            }))
+            (job / "recipient.json").write_text(json.dumps({"fingerprint": "test"}))
+
+            def mailbox_status(*args):
+                with log.open("ab") as stream:
+                    stream.write(b" update")
+                return [{"vsize": 1}]
+
+            process = MagicMock(stdin=io.BytesIO(), returncode=0)
+            process.wait.return_value = 0
+            (job / "payload.tar.gpg.part").write_bytes(b"encrypted")
+            with patch.object(drive_worker, "HOME", home), patch.object(drive_worker, "JOB", job), \
+                    patch.object(drive_worker, "cpanel_api", side_effect=mailbox_status) as quota, \
+                    patch.object(drive_worker, "require_capacity"), \
+                    patch.object(drive_worker.subprocess, "Popen", return_value=process):
+                self.assertEqual(drive_worker.archive_once()["stage"], "archive_ready")
+            quota.assert_called_once_with("Mailboxes", "get_mailbox_status_list", ("account=info@example.com",))
+            manifest = json.loads((job / "manifest.json").read_text())
+            entry = next(item for item in manifest["entries"] if item["path"].endswith("/dovecot.list.index.log"))
+            self.assertEqual(entry["sha256"], drive_worker.sha256(log))
+            self.assertEqual(manifest["mail_quota_adjustments"]["info@example.com"]["used_bytes"], log.stat().st_size)
+
     def response(self, payload, code=0):
         client = MagicMock()
         output = MagicMock()
