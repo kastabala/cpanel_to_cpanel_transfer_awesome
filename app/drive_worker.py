@@ -21,6 +21,7 @@ import configparser
 ROOTS = ("public_html", "etc", "mail")
 APPEND_ONLY_LOG = "public_html/error_log"
 MIB = 1024 ** 2
+MAX_ARCHIVE_MANIFEST_BYTES = 128 * MIB
 HOME = Path(os.path.expanduser("~")).resolve()
 JOB = None
 
@@ -63,20 +64,47 @@ def archive_retry_allowed(side, current):
         return True
     if side == "target":
         return stage in ("waiting_for_source", "downloading") or (
-            stage == "blocked" and error in ("STOP_REQUESTED", "SOURCE_UPLOAD_WAIT_EXPIRED", "DRIVE_TRANSFER_FAILED"))
+            stage == "blocked" and error in (
+                "STOP_REQUESTED", "SOURCE_UPLOAD_WAIT_EXPIRED", "DRIVE_TRANSFER_FAILED", "INVALID_ARCHIVE_MANIFEST"))
+    if side == "source" and stage == "blocked" and error == "PermissionError":
+        return current.get("source_archive_unwritten") is True
     return side == "source" and (
         stage == "uploaded" or (stage == "blocked" and error in (
             "STOP_REQUESTED", "SOURCE_CHANGED_DURING_HASH", "SOURCE_CHANGED_DURING_ARCHIVE",
             "SOURCE_CHANGED_RESCAN_REQUIRED", "SOURCE_FILES_KEEP_CHANGING", "DRIVE_TRANSFER_FAILED")))
 
 
+def read_retry_status():
+    current = json.loads((JOB / "status.json").read_text())
+    if current.get("stage") == "blocked" and current.get("error") == "PermissionError":
+        # Legacy permission errors carry no phase. Require the absence of archive artifacts.
+        current["source_archive_unwritten"] = False
+        for name in ("manifest.json", "manifest.json.new", "encryption.log", "payload.tar.gpg.part",
+                     "payload.tar.gpg", "archive.json", "archive.json.new"):
+            try:
+                (JOB / name).lstat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                break
+            break
+        else:
+            current["source_archive_unwritten"] = True
+    return current
+
+
 def reset_archive_retry(options):
-    previous = json.loads((JOB / "status.json").read_text())
+    previous = read_retry_status()
     if not archive_retry_allowed(options["side"], previous):
         raise RuntimeError("UNSAFE_ARCHIVE_RETRY")
     if options["side"] == "target" and any((JOB / name).exists() or (JOB / name).is_symlink()
                                             for name in ("staging", "manifest.json")):
         raise RuntimeError("TARGET_ALREADY_STAGED")
+    if options["side"] == "target" and previous.get("error") == "INVALID_ARCHIVE_MANIFEST":
+        for name in ("archive.json", "payload.tar.gpg"):
+            path = JOB / name
+            if path.is_symlink() or not path.is_file():
+                raise RuntimeError("UNSAFE_ARCHIVE_RETRY")
     if previous["stage"] != "uploaded":
         install_worker(options["worker_code"])
         marker = JOB / "stop.requested"
@@ -756,6 +784,8 @@ def archive_once():
     if adjustments is not None:
         manifest["mail_quota_adjustments"] = adjustments
     encoded_manifest = json.dumps(manifest).encode()
+    if len(encoded_manifest) > MAX_ARCHIVE_MANIFEST_BYTES:
+        raise RuntimeError("ARCHIVE_MANIFEST_TOO_LARGE")
     try:
         if compressed:
             state("measuring_archive")
@@ -825,8 +855,10 @@ def stage_archive():
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|*") as source:
             first = source.next()
-            if first is None or first.name != "migration-manifest.json" or not first.isfile() or not 0 < first.size <= 32 * 1024 * 1024:
+            if first is None or first.name != "migration-manifest.json" or not first.isfile() or first.size <= 0:
                 raise RuntimeError("INVALID_ARCHIVE_MANIFEST")
+            if first.size > MAX_ARCHIVE_MANIFEST_BYTES:
+                raise RuntimeError("ARCHIVE_MANIFEST_TOO_LARGE")
             manifest = json.loads(source.extractfile(first).read())
             roots = manifest["folders"]
             if manifest["job"] != JOB.name or not roots or len(set(roots)) != len(roots) or any(root not in ROOTS for root in roots):
@@ -1606,7 +1638,7 @@ def main():
             (JOB / "stop.requested").touch(mode=0o600, exist_ok=True)
             result = {"stage": "stop_requested"}
         elif action == "status":
-            result = json.loads((JOB / "status.json").read_text())
+            result = read_retry_status()
             try:
                 fcntl.flock(job_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 result["worker_running"] = False

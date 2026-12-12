@@ -321,6 +321,25 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertEqual([row["id"] for row in main.saved_jobs()], [identifier])
         self.assertEqual(reset.call_count, 2)
 
+    def test_retry_reuses_record_after_source_permission_failure_before_archive(self):
+        identifier, body = self.record("blocked")
+        main.RESUME_CONNECTIONS[identifier] = (body,)
+        source = {"stage": "blocked", "error": "PermissionError", "worker_running": False}
+        target = {"stage": "blocked", "error": "STOP_REQUESTED", "worker_running": False}
+        with patch.object(main.jobs, "status", side_effect=lambda endpoint, _: source if endpoint == body.source else target), \
+             patch.object(main.jobs, "reset_archive_retry") as reset, \
+             patch.object(main.jobs, "launch") as launch, patch.object(main, "begin_monitor"):
+            url = f"/api/jobs/{identifier}/retry"
+            self.assertEqual(self.client.post(url, headers=self.headers).status_code, 409)
+            reset.assert_not_called()
+            launch.assert_not_called()
+            source["source_archive_unwritten"] = True
+            response = self.client.post(url, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["id"], identifier)
+            self.assertEqual(reset.call_count, 2)
+            self.assertEqual(launch.call_count, 2)
+
     def test_saved_connection_survives_memory_clear_and_is_removed_on_delete(self):
         identifier, body = self.record("failed")
         encrypted = main.job_path(identifier).with_suffix(".connection")
@@ -354,6 +373,24 @@ class TransferHistoryTests(unittest.TestCase):
         self.assertEqual(main.load_job(identifier, body)["stage"], "blocked")
         reset.assert_not_called()
         launch.assert_not_called()
+
+    def test_retry_after_target_manifest_error_uses_only_uploaded_archive(self):
+        identifier, body = self.record("blocked")
+        main.RESUME_CONNECTIONS[identifier] = (body,)
+        source = {"stage": "prepared", "worker_running": False}
+        target = {"stage": "blocked", "error": "INVALID_ARCHIVE_MANIFEST", "worker_running": False}
+        with patch.object(main.jobs, "status", side_effect=lambda endpoint, _: source if endpoint == body.source else target), \
+             patch.object(main.jobs, "reset_archive_retry") as reset, \
+             patch.object(main.jobs, "launch") as launch, patch.object(main, "begin_monitor"):
+            url = f"/api/jobs/{identifier}/retry"
+            self.assertEqual(self.client.post(url, headers=self.headers).status_code, 409)
+            reset.assert_not_called()
+            launch.assert_not_called()
+            source["stage"] = "uploaded"
+            response = self.client.post(url, headers=self.headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["id"], identifier)
+            launch.assert_called_once_with(body.target, identifier, "receive")
 
     def test_retry_after_failed_setup_preserves_backup_identity(self):
         identifier, body = self.record("failed")

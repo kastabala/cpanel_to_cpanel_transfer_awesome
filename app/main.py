@@ -601,9 +601,10 @@ async def retry_transfer(identifier: str, body: Connections | None = None, websi
             elif job["stage"] in ("blocked", "stopped"):
                 source, target = await asyncio.gather(asyncio.to_thread(jobs.status, body.source, identifier),
                                                       asyncio.to_thread(jobs.status, body.target, identifier))
-                if not archive_retry_allowed("source", source) or not archive_retry_allowed("target", target):
-                    raise HTTPException(409, "Sunucudaki aşama güvenli yeniden denemeye uygun değil. Aktarım kaydı korunuyor.")
                 source_uploaded = source["stage"] == "uploaded"
+                if (not archive_retry_allowed("source", source) or not archive_retry_allowed("target", target)
+                        or (target.get("error") == "INVALID_ARCHIVE_MANIFEST" and not source_uploaded)):
+                    raise HTTPException(409, "Sunucudaki aşama güvenli yeniden denemeye uygun değil. Aktarım kaydı korunuyor.")
                 await asyncio.to_thread(jobs.reset_archive_retry, body.target, identifier, "target")
                 await asyncio.to_thread(jobs.reset_archive_retry, body.source, identifier, "source")
                 job["stage"] = "prepared"
