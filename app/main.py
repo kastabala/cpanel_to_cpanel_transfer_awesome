@@ -15,7 +15,7 @@ import datetime
 
 import paramiko
 import httpx
-from . import connection_store, drive_control, jobs
+from . import connection_store, drive_control, jobs, replay
 from .drive_worker import archive_retry_allowed
 from .drive_control import connection as google_connection
 from .drive_control import router as drive_router
@@ -111,11 +111,20 @@ def job_path(identifier):
     return DATA / ("job-" + identifier + ".json")
 
 
-def load_job(identifier, body):
+def read_record(identifier):
     try:
         job = json.loads(job_path(identifier).read_text())
     except (OSError, ValueError):
         raise HTTPException(404, "Aktarım bulunamadı.")
+    if job.get("id") != identifier:
+        raise HTTPException(409, "Aktarım kimliği eşleşmiyor.")
+    return job
+
+
+def load_job(identifier, body):
+    job = read_record(identifier)
+    if job.get("kind"):
+        raise HTTPException(409, "Bu işlem için yedekten aktarım seçeneklerini kullanın.")
     if job["source_host"] != body.source.host or job["target_host"] != body.target.host:
         raise HTTPException(409, "Sunucular kayıtlı aktarımla eşleşmiyor.")
     for side in ("source", "target"):
@@ -125,6 +134,11 @@ def load_job(identifier, body):
         if job.get(side + "_port", 22) != endpoint.port:
             raise HTTPException(409, "Bağlantı noktası kayıtlı aktarımla eşleşmiyor.")
     return job
+
+
+def protect_origin(job):
+    if job["stage"] == "complete" and any(row.get("origin_job_id") == job["id"] for row in saved_jobs()):
+        raise HTTPException(409, "Bağlı denemelerin ilk aktarım kaydı korunuyor.")
 
 
 def persist_job(job):
@@ -195,6 +209,132 @@ def get_job_connection(identifier, body):
     return restored
 
 
+REPLAY_RESERVED = {"preparing", "awaiting_approval", "publishing", "stopping", "reconciling",
+                   "verification_required"}
+REPLAY_STAGES = REPLAY_RESERVED | {"complete", "blocked", "failed", "stopped"}
+
+
+def endpoint_info(endpoint):
+    return endpoint.model_dump(exclude={"password"})
+
+
+def account_info(job, role):
+    return {"host": job[role + "_host"], "port": job.get(role + "_port", 22),
+            "username": job.get(role + "_username")}
+
+
+def server_keys(info):
+    host = info["host"] if info["port"] == 22 else "[{}]:{}".format(info["host"], info["port"])
+    keys = paramiko.HostKeys(str(Path(__file__).with_name("known_hosts"))).lookup(host)
+    return {key.get_base64() for key in keys.values()} if keys else set()
+
+
+def saved_endpoint(raw, role, expected):
+    try:
+        endpoint = Endpoint.model_validate(raw[role])
+    except (ValueError, KeyError, TypeError):
+        return None
+    return endpoint if endpoint_info(endpoint) == expected else None
+
+
+def saved_first_target(identifier, expected):
+    raw = connection_store.read(job_path(identifier).with_suffix(".connection"), identifier)
+    if raw is None and identifier in RESUME_CONNECTIONS:
+        raw = {"target": RESUME_CONNECTIONS[identifier][0].target}
+    return saved_endpoint(raw, "target", expected)
+
+
+def linked_first_target(origin, history):
+    # History is newest first. Never fall back past a rejected login.
+    expected = account_info(origin, "target")
+    keys = sorted(jobs.key_digest(key) for key in server_keys(expected))
+    if not keys:
+        return None
+    for row in history:
+        if row.get("origin_job_id") != origin["id"]:
+            continue
+        if not row["original_ready"]:
+            return None
+        if row["monitoring"] or any(row.get(k) != origin.get(k) for k in ("drive_folder_id", "drive_backup_id", "backup_name")):
+            continue
+        # A preview or a successful cleanup of the first host proves SSH login
+        # even when the original archive directory could not be opened.
+        cleaned = row.get("cleaned") and row["stage"] in ("blocked", "complete", "failed", "stopped")
+        if not cleaned and row["stage"] != "awaiting_approval":
+            continue
+        job = read_record(row["id"])
+        role = "original" if job.get("alternate") else "target"
+        if role not in job.get("roles", []) or job.get("keys", {}).get(role) != keys:
+            continue
+        endpoint = replay_credentials(job).get(role)
+        if endpoint and endpoint_info(endpoint) == expected:
+            return endpoint
+    return None
+
+
+def replay_credentials(job):
+    raw = connection_store.read(job_path(job["id"]).with_suffix(".connection"), job["id"])
+    result = {}
+    for role in ("original", "target"):
+        endpoint = saved_endpoint(raw, role, account_info(job, role))
+        if endpoint:
+            result[role] = endpoint
+    return result
+
+
+def available_replay_credentials(job):
+    credentials = replay_credentials(job)
+    same = account_info(job, "original") == account_info(job, "target")
+    if job.get("original_rejected"):
+        credentials.pop("original", None)
+        if same:
+            credentials.pop("target", None)
+        return credentials
+    if "original" not in credentials:
+        original = credentials.get("target") if same else None
+        if not original:
+            original = saved_first_target(job["origin_job_id"], account_info(job, "original"))
+        if original:
+            credentials["original"] = original
+    if same and "original" in credentials:
+        credentials["target"] = credentials["original"]
+    return credentials
+
+
+def save_replay_credentials(job, endpoints):
+    path = job_path(job["id"]).with_suffix(".connection")
+    data = {role: dict(endpoint_info(ep), password=ep.password.get_secret_value())
+            for role, ep in endpoints.items()}
+    try:
+        connection_store.save(path, job["id"], data)
+        if replay_credentials(job) != endpoints:
+            raise ValueError()
+    except (ValueError, OSError):
+        raise HTTPException(409, "Şifreli bağlantı deposu kullanılamıyor.") from None
+
+
+def reserve_replay(origin, original, target, request_id, history=None, **details):
+    # Caller serializes admission and deletion with PROBE_LOCK.
+    if history is None:
+        history = saved_jobs()
+    for row in history:
+        if row.get("kind") == "replay" and row.get("request_id") == request_id:
+            if row["origin_job_id"] != origin["id"] or account_info(row, "target") != endpoint_info(target):
+                raise HTTPException(409, "Bu istek başka bir aktarıma ait.")
+            return read_record(row["id"])
+    admit_account(target, history=history)
+    job = {key: origin[key] for key in ("source_host", "source_username", "source_port", "drive_backup_id",
+           "drive_folder_id", "backup_name", "folders", "bytes", "files") if key in origin}
+    for role, endpoint in (("original", original), ("target", target)):
+        job.update({role + "_" + k: v for k, v in endpoint_info(endpoint).items()})
+    job.update(id=secrets.token_hex(12), kind="replay", origin_job_id=origin["id"], version=1,
+               stage="preparing", created_at=time.time(), request_id=request_id, cleaned=False,
+               generation=1, roles=[], **details)
+    save_replay_credentials(job, {"original": original, "target": target})
+    persist_job(job)
+    return job
+
+
 @app.get("/api/jobs")
 def saved_jobs():
     result = []
@@ -205,7 +345,10 @@ def saved_jobs():
                     or any(not isinstance(job.get(key), str) or not job[key] for key in ("id", "stage", "source_host", "target_host"))
                     or not re.fullmatch(r"[a-f0-9]{24}", job["id"])
                     or path.name != "job-" + job["id"] + ".json"
-                    or job["stage"] not in {"preparing", "prepared", "starting", "running", "start_interrupted", "files_complete", "verification_required", "complete", "failed", "blocked", "stopped"}
+                    or job.get("kind") not in (None, "replay")
+                    or (job.get("kind") == "replay" and (
+                        not re.fullmatch(r"[a-f0-9]{24}", job["origin_job_id"]) or job["stage"] not in REPLAY_STAGES))
+                    or (not job.get("kind") and job["stage"] not in {"preparing", "prepared", "starting", "running", "start_interrupted", "files_complete", "verification_required", "complete", "failed", "blocked", "stopped"})
                     or any(key in job and (not isinstance(job[key], str) or not job[key]) for key in ("source_username", "target_username"))
                     or any(key in job and (type(job[key]) is not int or not 1 <= job[key] <= 65535) for key in ("source_port", "target_port"))
                     or any(job.get(key) is not None and not isinstance(job[key], (int, float)) for key in ("created_at", "updated_at"))):
@@ -214,7 +357,21 @@ def saved_jobs():
             for key in ("folders", "source_username", "target_username", "source_port", "target_port", "created_at", "updated_at", "last_checked_at", "backup_name", "drive_folder_id", "drive_backup_id", "bytes", "files", "last_status", "last_error", "connection_error", "target_cleanup"):
                 if key in job: item[key] = job[key]
             item["monitoring"] = job["id"] in ACTIVE
+            if job.get("kind") == "replay":
+                for key in ("kind", "request_id", "origin_job_id", "version", "original_host", "original_username",
+                            "original_port", "preview", "completed_at", "cleaned", "partial", "progress", "alternate", "review"):
+                    if key in job:
+                        item[key] = job[key]
+                creds = available_replay_credentials(job)
+                item.update(monitoring=job["id"] in replay.tasks, original_ready="original" in creds,
+                            target_ready="target" in creds, resume_ready=len(creds) == 2)
+                result.append(item)
+                continue
             item["resume_ready"] = job_connection(job["id"]) is not None
+            if job["stage"] == "complete":
+                reason = replay.ineligible(job, item["monitoring"])
+                item.update(replay_available=not reason, replay_reason=reason,
+                            original_ready=item["resume_ready"] or saved_first_target(job["id"], account_info(job, "target")) is not None)
             if not item["monitoring"] and pending_worker_sides(job):
                 item["delete_needs_connection"] = cached_connection(job) is None
             if "mail_verification" in job:
@@ -222,7 +379,47 @@ def saved_jobs():
             result.append(item)
         except (OSError, ValueError, KeyError, TypeError):
             raise HTTPException(409, "Aktarım geçmişi okunamıyor: " + path.name + ". Yeni aktarım başlatmadan önce kaydı kurtarın.")
-    return sorted(result, key=lambda item: item.get("created_at") or 0, reverse=True)
+    result.sort(key=lambda item: item.get("created_at") or 0, reverse=True)
+    linked = {}
+    for row in result:
+        if row.get("origin_job_id"):
+            linked.setdefault(row["origin_job_id"], []).append(row["id"])
+    for row in result:
+        if row["id"] in linked:
+            row["replay_ids"] = linked[row["id"]]
+            if row.get("original_ready") is False and not row.get("kind"):
+                row["original_ready"] = linked_first_target(row, result) is not None
+    return result
+
+
+class ReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: str = Field(pattern="^[a-f0-9]{32}$")
+    confirmed: bool = Field(strict=True)
+    original_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    target: Endpoint | None = None
+
+
+class ReplayAction(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    version: int = Field(strict=True, ge=1)
+    confirmed: bool = Field(default=False, strict=True)
+    writes_paused: bool = Field(default=False, strict=True)
+    digest: str | None = None
+    original_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+    target_password: SecretStr | None = Field(default=None, min_length=1, max_length=4096)
+
+
+@app.post("/api/jobs/{identifier}/replay")
+async def start_replay(identifier: str, body: ReplayRequest):
+    async with PROBE_LOCK:
+        return replay.start(identifier, body)
+
+
+@app.post("/api/jobs/{identifier}/replay/{action}")
+async def control_replay(identifier: str, action: str, body: ReplayAction):
+    async with PROBE_LOCK:
+        return replay.control(identifier, action, body)
 
 
 def new_record(body):
@@ -345,6 +542,10 @@ async def delete_transfer(identifier: str, body: DeleteTransfer):
         if (record["monitoring"]
                 or record["stage"] not in ("failed", "complete", "blocked", "stopped", "verification_required")):
             raise HTTPException(409, "Aktif aktarım silinemez.")
+        if record.get("replay_ids"):
+            raise HTTPException(409, "Bağlı denemeler silinmeden asıl aktarım silinemez.")
+        if record.get("kind") and (record["stage"] in REPLAY_RESERVED or not record["cleaned"]):
+            raise HTTPException(409, "Önce denemeyi sonuçlandırın ve geçici kopyaları temizleyin.")
         pending = pending_worker_sides(record)
         if pending:
             connection = body.connections or cached_connection(record)
@@ -360,7 +561,8 @@ async def delete_transfer(identifier: str, body: DeleteTransfer):
                 raise HTTPException(409, "Uzak işlem hâlâ çalışıyor veya durduğu doğrulanamadı. Kayıt ve yedek korunuyor.")
             record["last_status"].update(zip(pending, statuses))
             persist_job(record)
-        await trash_transfer_backup(record)
+        if not record.get("kind"):
+            await trash_transfer_backup(record)
         path.with_suffix(".files").unlink(missing_ok=True)
         path.with_suffix(".connection").unlink(missing_ok=True)
         path.unlink()
@@ -446,11 +648,21 @@ def begin_monitor(identifier, body):
 
 
 def admit_target(body, identifier=None):
-    for previous in saved_jobs():
-        if (previous["id"] != identifier and previous["target_host"] == body.target.host
-                and previous.get("target_username", body.target.username) == body.target.username
-                and previous.get("target_port", 22) == body.target.port
-                and previous["stage"] in ("preparing", "prepared", "starting", "running", "start_interrupted")):
+    admit_account(body.target, identifier)
+
+
+def admit_account(target, identifier=None, history=None):
+    info = endpoint_info(target)
+    for previous in history if history is not None else saved_jobs():
+        stages = REPLAY_RESERVED if previous.get("kind") else {
+            "preparing", "prepared", "starting", "running", "start_interrupted", "files_complete"}
+        if previous["id"] == identifier or previous["stage"] not in stages:
+            continue
+        other = account_info(previous, "target")
+        if other["username"] and other["username"] != target.username:
+            continue
+        if ((other["host"], other["port"]) == (target.host, target.port)
+                or server_keys(info) & server_keys(other)):
             raise HTTPException(409, "Bu hedef hesapta devam eden aktarım var. Listedeki aktarımın durumunu kontrol edin.")
 
 
@@ -629,11 +841,13 @@ async def retry_transfer(identifier: str, body: Connections | None = None, websi
 @app.post("/api/jobs/{identifier}/status")
 async def migration_status(identifier: str, body: Connections):
     job = load_job(identifier, body)
+    protect_origin(job)
     try:
         sides = ("source", "target")
         results = await asyncio.gather(*(asyncio.to_thread(jobs.status, getattr(body, side), identifier)
                                          for side in sides), return_exceptions=True)
         job = load_job(identifier, body)
+        protect_origin(job)
         now = time.time()
         if any(isinstance(result, Exception) for result in results):
             last = job.setdefault("last_status", {})
@@ -679,7 +893,7 @@ async def migration_status(identifier: str, body: Connections):
 
 @app.post("/api/jobs/{identifier}/stop")
 async def stop_migration(identifier: str, body: Connections):
-    load_job(identifier, body)
+    protect_origin(load_job(identifier, body))
     try:
         source, target = await asyncio.gather(asyncio.to_thread(jobs.stop, body.source, identifier),
                                                asyncio.to_thread(jobs.stop, body.target, identifier))
@@ -708,11 +922,19 @@ async def publication_plan(identifier: str, body: Connections):
 
 @app.post("/api/jobs/{identifier}/publish")
 async def publish_migration(identifier: str, body: Connections):
-    load_job(identifier, body)
-    try:
-        return await asyncio.to_thread(jobs.publish, body.target, identifier)
-    except Exception as error:
-        raise HTTPException(409, "Yayınlama başlatılmadı: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
+    async with PROBE_LOCK:
+        job = load_job(identifier, body)
+        if job["stage"] == "complete":
+            raise HTTPException(409, "Tamamlanmış aktarım tekrar yayınlanamaz.")
+        admit_target(body, identifier)
+        try:
+            result = await asyncio.to_thread(jobs.publish, body.target, identifier)
+        except Exception as error:
+            raise HTTPException(409, "Yayınlama başlatılamadı: " + (str(error) if isinstance(error, RuntimeError) else type(error).__name__))
+        job["stage"] = "running"
+        persist_job(job)
+        begin_monitor(identifier, body)
+        return result
 
 
 @app.post("/api/jobs/{identifier}/resume-publication")
@@ -780,6 +1002,7 @@ async def cleanup_transfer(identifier: str):
 @app.post("/api/jobs/{identifier}/verify-mail")
 async def verify_mail(identifier: str, body: Connections):
     job = load_job(identifier, body)
+    protect_origin(job)
     if "mail" not in job.get("folders", ["mail"]):
         raise HTTPException(409, "Bu aktarım posta dosyalarını içermiyor.")
     try:
@@ -818,6 +1041,7 @@ async def verify_mail(identifier: str, body: Connections):
             source, target = await read_mail_statuses()
             matches = comparable(source) == comparable(target)
         job = load_job(identifier, body)
+        protect_origin(job)
         result = dict(job.get("mail_verification", {}), matching=matches, source=source, target=target)
         result.setdefault("mailbox_password_login", "NOT_VERIFIED")
         result.setdefault("new_message_delivery", "NOT_VERIFIED")
@@ -859,6 +1083,7 @@ async def reconnect(identifier: str, body: Connections | None = None):
         supplied = body is not None
         body = get_job_connection(identifier, body)
         record = load_job(identifier, body)
+        protect_origin(record)
         if supplied:
             save_connection(identifier, body)
         try:

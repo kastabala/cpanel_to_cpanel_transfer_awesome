@@ -74,6 +74,34 @@ type Remote = {
 export type Transfer = {
   id: string
   stage: string
+  folders?: string[]
+  kind?: "replay"
+  replay_ids?: string[]
+  replay_available?: boolean
+  replay_reason?: string
+  origin_job_id?: string
+  version?: number
+  completed_at?: number
+  original_host?: string
+  original_username?: string
+  original_port?: number
+  original_ready?: boolean
+  target_ready?: boolean
+  alternate?: boolean
+  cleaned?: boolean
+  partial?: boolean
+  progress?: string
+  review?: { added: number; missing: number; changed: number; mailboxes_created: number }
+  preview?: {
+    digest: string
+    additions: number
+    identical: number
+    conflict_count: number
+    conflicts: string[]
+    mailboxes: { email: string; exists: boolean }[]
+    format_change: boolean
+    quotas: string[]
+  }
   source_host?: string
   source_username?: string
   source_port?: number
@@ -95,6 +123,43 @@ export type Transfer = {
   backup_name?: string
   files?: number
   bytes?: number
+}
+
+export const replayLabels = {
+  prepare: "Yedekten tekrar aktar",
+  approve: "Planı incele",
+  recheck: "Yeniden kontrol et",
+  stop: "Denemeyi durdur",
+  reconnect: "Yeniden bağlan",
+  verify: "Sonucu doğrula",
+  close: "İncelemeyi kapat",
+  cleanup: "Geçici kopyaları temizle",
+}
+
+export type ReplayAction = keyof typeof replayLabels
+
+export function replayActions(record: Transfer): ReplayAction[] {
+  const { stage, monitoring } = record
+  if (record.kind !== "replay") return stage === "complete" && record.replay_available && !monitoring ? ["prepare"] : []
+  const actions: ReplayAction[] = []
+  if (["preparing", "publishing", "reconciling", "stopping"].includes(stage)) {
+    if (!monitoring) actions.push("reconnect")
+    if (stage !== "stopping") actions.push("stop")
+  } else if (!monitoring) {
+    if (stage === "blocked" || stage === "awaiting_approval") {
+      if (record.preview) actions.push("approve")
+      actions.push("recheck")
+      if (stage !== "blocked" || !record.cleaned) actions.push("stop")
+    } else if (stage === "verification_required") {
+      actions.push("verify")
+      if (record.partial) actions.push("close")
+    } else if (["complete", "failed", "stopped"].includes(stage) && !record.cleaned) actions.push("cleanup")
+  }
+  return actions
+}
+
+export function reviewText({ review }: Transfer) {
+  if (review) return `${review.added} öğe eklendi · ${review.missing} eksik · ${review.changed} farklı · ${review.mailboxes_created} posta kutusu oluşturuldu.`
 }
 
 export function repeatAction(record: Transfer) {

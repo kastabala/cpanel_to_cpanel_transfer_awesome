@@ -1,13 +1,15 @@
-import type { ReactNode } from "react"
-import { ExternalLink, FolderOpen, RefreshCw } from "lucide-react"
+import { Fragment, type ReactNode } from "react"
+import { ChevronDown, ExternalLink, FolderOpen, RefreshCw } from "lucide-react"
 import { sideLabels, sides } from "@/components/panel-fields"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty"
 import { Progress } from "@/components/ui/progress"
 import { Spinner } from "@/components/ui/spinner"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import { canResumePublication, errorText, inFlight, labels, mailFormatConflict, needsMonitor, numberFormat, pendingLabels, phases, size, transferProgress, type RowAction, type Transfer } from "./model"
+import { canResumePublication, errorText, inFlight, labels, mailFormatConflict, needsMonitor, numberFormat, pendingLabels, phases,
+  replayActions, replayLabels, reviewText, size, transferProgress, type ReplayAction, type RowAction, type Transfer } from "./model"
 
 type HistoryProps = {
   records: Transfer[]
@@ -21,9 +23,26 @@ type HistoryProps = {
   onFiles: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
   onDelete: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
   onRepeat: (record: Transfer, trigger: HTMLButtonElement, pointer: boolean) => void
+  onReplay: (record: Transfer, action: ReplayAction, trigger: HTMLButtonElement, pointer: boolean) => void
   onUpdate: (record: Transfer) => void
   onStop: (record: Transfer) => void
   onCleanup: (record: Transfer) => void
+}
+
+function groupHistory(records: Transfer[]) {
+  // The API returns newest first. Keep the whole group at its newest activity.
+  const groups = new Map<string, { origin?: Transfer; attempts: Transfer[] }>()
+  for (const record of records) {
+    const id = record.origin_job_id || record.id
+    let group = groups.get(id)
+    if (!group) {
+      group = { attempts: [] }
+      groups.set(id, group)
+    }
+    if (record.kind === "replay") group.attempts.push(record)
+    else group.origin = record
+  }
+  return groups
 }
 
 export function History(props: HistoryProps) {
@@ -47,7 +66,28 @@ export function History(props: HistoryProps) {
               )}</TableRow>
             </TableHeader>
             <TableBody id="history" role="rowgroup">
-              {records.map(record => <HistoryRow key={record.id} record={record} {...props} />)}
+              {Array.from(groupHistory(records), ([id, { origin, attempts }]) => (
+                <Fragment key={id}>
+                  {origin && <HistoryRow record={origin} linked={attempts.length > 0} {...props} />}
+                  {attempts.length > 0 && (
+                    <TableRow role="row" className="bg-muted/30">
+                      <TableCell role="cell" colSpan={5}>
+                        <Collapsible key={attempts[0].id} defaultOpen>
+                          <CollapsibleTrigger render={<Button variant="ghost" size="sm" />} className="group">
+                            <ChevronDown data-icon="inline-start" aria-hidden="true" className="-rotate-90 group-aria-expanded:rotate-0" />
+                            Tekrar aktarımlar ({attempts.length})
+                          </CollapsibleTrigger>
+                          <CollapsibleContent>
+                            <ul className="mt-2 flex flex-col divide-y rounded-lg border bg-card">
+                              {attempts.map(attempt => <HistoryRow key={attempt.id} record={attempt} {...props} />)}
+                            </ul>
+                          </CollapsibleContent>
+                        </Collapsible>
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Fragment>
+              ))}
             </TableBody>
           </Table>
         </div>
@@ -73,18 +113,83 @@ function Cell({ label, children }: { label: string; children: ReactNode }) {
   )
 }
 
-function HistoryRow({ record, busyRecords, rowFeedback, onFiles, onDelete, onRepeat, onUpdate, onStop, onCleanup, onRowRefresh }: HistoryProps & { record: Transfer }) {
+function replayDeleteHint(record: Transfer) {
+  if (record.monitoring) return "İşlem sürerken silinemez."
+  if (["complete", "failed", "stopped", "blocked"].includes(record.stage) && record.cleaned) return
+  if (["complete", "failed", "stopped"].includes(record.stage)) return "Önce geçici kopyaları temizleyin."
+  if (["awaiting_approval", "blocked"].includes(record.stage)) return "Silmek için önce denemeyi durdurun."
+  return "Silmek için önce işlem sonucunu doğrulayın."
+}
+
+function HistoryRow({ record, linked, busyRecords, rowFeedback, onFiles, onDelete, onRepeat, onReplay, onUpdate, onStop, onCleanup, onRowRefresh }: HistoryProps & { record: Transfer; linked?: boolean }) {
+  const replay = record.kind === "replay"
   const reconnect = needsMonitor(record)
   const resume = canResumePublication(record)
-  const retry = ["failed", "blocked", "stopped", "start_interrupted"].includes(record.stage) && !record.monitoring
-  const removable = ["failed", "complete", "blocked", "stopped", "verification_required"].includes(record.stage) && !record.monitoring
+  const retry = !replay && ["failed", "blocked", "stopped", "start_interrupted"].includes(record.stage) && !record.monitoring
+  const protectedOrigin = linked || Boolean(record.replay_ids?.length)
+  const deleteHint = protectedOrigin ? "Önce bağlı denemeleri silin." : replay ? replayDeleteHint(record) : undefined
+  const showDelete = replay || (!record.monitoring && ["failed", "complete", "blocked", "stopped", "verification_required"].includes(record.stage))
   const action = busyRecords.get(record.id)
   const feedback = rowFeedback[record.id]
   const showFeedback = feedback?.text && (!feedback.stage || feedback.stage === record.stage)
   const stopPending = Boolean(showFeedback && feedback.stopPending)
   const repeating = action === "retry" || action === "reconnect" || action === "resume-publication"
+  const status = (
+    <div className="flex min-w-0 flex-col items-start gap-1.5">
+      {replay ? <ReplayStatus record={record} /> : <TransferStatus record={record} />}
+      <span role="status" className={showFeedback && !action ? "text-xs" : "sr-only"}>
+        {action ? pendingLabels[action] : showFeedback && <Detail error={feedback.error}>{feedback.text}</Detail>}
+      </span>
+    </div>
+  )
+  const actions = (
+    <div className="row-actions flex flex-wrap gap-2" aria-busy={action !== undefined}>
+      {replayActions(record).map(operation => (
+        <Button key={operation} type="button" size="sm" disabled={action !== undefined} aria-haspopup="dialog"
+          variant={operation === "prepare" || operation === "approve" ? "default" : "outline"}
+          onClick={e => onReplay(record, operation, e.currentTarget as HTMLButtonElement, e.detail > 0)}>
+          {replayLabels[operation]}
+        </Button>
+      ))}
+      {record.stage !== "failed" && (!replay || record.preview) && <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" onClick={e => onFiles(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Dosyalar</Button>}
+      <Button type="button" size="sm" variant="outline" disabled={action === "status"} onClick={() => onRowRefresh(record)}>
+        {action === "status" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "status" ? pendingLabels.status : "Durumu al"}
+      </Button>
+      {(reconnect || retry || repeating) && (
+        <Button type="button" size="sm" variant="outline" disabled={action !== undefined} aria-haspopup={resume && record.resume_ready ? "dialog" : undefined}
+          onClick={e => onRepeat(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>
+          {repeating && <Spinner aria-hidden="true" data-icon="inline-start" />}
+          {repeating ? pendingLabels[action] : reconnect ? "İzlemeyi bağla" : resume ? "Yedekten devam et" : record.stage === "start_interrupted" ? "Başlatmayı tamamla" : "Tekrar dene"}
+        </Button>
+      )}
+      {record.resume_ready && (reconnect || retry) && <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onUpdate(record)}>Şifreleri güncelle</Button>}
+      {!replay && (record.monitoring || action === "stop") && <Button type="button" size="sm" variant="outline" disabled={action !== undefined || stopPending} onClick={() => onStop(record)}>
+        {action === "stop" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "stop" ? pendingLabels.stop : stopPending ? "Sunucu bekleniyor…" : "Durdur"}
+      </Button>}
+      {!replay && record.stage === "complete" && record.target_cleanup?.cleaned === false && !record.monitoring &&
+        <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onCleanup(record)}>
+          {action === "cleanup" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "cleanup" ? pendingLabels.cleanup : "Geçici kopyaları temizle"}
+        </Button>}
+      {showDelete && <Button type="button" size="sm" variant="destructive" disabled={action !== undefined || !!deleteHint}
+        aria-haspopup="dialog" onClick={e => onDelete(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>
+        {protectedOrigin ? "İlk aktarımı sil" : "Sil"}
+      </Button>}
+      {deleteHint && <div className="basis-full"><Detail>{deleteHint}</Detail></div>}
+    </div>
+  )
+  if (replay) return (
+    <li id={`job-${record.id}`} tabIndex={-1}
+      className="grid gap-3 p-3 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:grid-cols-[1fr_1.3fr_1.25fr]">
+      <div className="flex min-w-0 flex-col gap-1">
+        <strong>{record.target_username}@{record.target_host}{record.target_port && record.target_port !== 22 ? `:${record.target_port}` : ""}</strong>
+        <Detail>{record.created_at && new Date(record.created_at * 1000).toLocaleString("tr-TR")}</Detail>
+      </div>
+      {status}
+      <div>{actions}</div>
+    </li>
+  )
   return (
-    <TableRow role="row">
+    <TableRow role="row" id={`job-${record.id}`} tabIndex={-1}>
       {sides.map(side => (
         <Cell key={side} label={sideLabels[side]}>
           <strong className="font-semibold">{record[`${side}_username`] || "Önceki hesap"}</strong>
@@ -92,12 +197,7 @@ function HistoryRow({ record, busyRecords, rowFeedback, onFiles, onDelete, onRep
           {side === "source" && <Detail>{record.created_at ? new Date(record.created_at * 1000).toLocaleString("tr-TR") : "Önceki aktarım"}</Detail>}
         </Cell>
       ))}
-      <Cell label="Durum">
-        <TransferStatus record={record} />
-        <span role="status" className={showFeedback && !action ? "text-xs" : "sr-only"}>
-          {action ? pendingLabels[action] : showFeedback && <Detail error={feedback.error}>{feedback.text}</Detail>}
-        </span>
-      </Cell>
+      <Cell label="Durum">{status}</Cell>
       <Cell label="Yedek">
         {record.drive_backup_id ? (
           <a className="inline-flex items-center gap-1.5 font-medium text-primary hover:underline" target="_blank"
@@ -106,37 +206,34 @@ function HistoryRow({ record, busyRecords, rowFeedback, onFiles, onDelete, onRep
           </a>
         ) : <Detail>Henüz hazırlanmadı</Detail>}
         {record.files !== undefined && <Detail>{record.files.toLocaleString("tr-TR")} dosya · {size(record.bytes)}</Detail>}
+        {record.stage === "complete" && !record.replay_available && <Detail>{record.replay_reason || "Tekrar aktarım için yedek bilgileri eksik."}</Detail>}
       </Cell>
-      <Cell label="İşlemler">
-        <div className="row-actions flex flex-wrap gap-2" aria-busy={action !== undefined}>
-          {record.stage !== "failed" && <Button type="button" size="sm" variant="outline" aria-haspopup="dialog" onClick={e => onFiles(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Dosyalar</Button>}
-          <Button type="button" size="sm" variant="outline" disabled={action === "status"} onClick={() => onRowRefresh(record)}>
-            {action === "status" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "status" ? pendingLabels.status : "Durumu al"}
-          </Button>
-          {(reconnect || retry || repeating) && (
-            <Button type="button" size="sm" variant="outline" disabled={action !== undefined} aria-haspopup={resume && record.resume_ready ? "dialog" : undefined}
-              onClick={e => onRepeat(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>
-              {repeating && <Spinner aria-hidden="true" data-icon="inline-start" />}
-              {repeating ? pendingLabels[action] : reconnect ? "İzlemeyi bağla" : resume ? "Yedekten devam et" : record.stage === "start_interrupted" ? "Başlatmayı tamamla" : "Tekrar dene"}
-            </Button>
-          )}
-          {record.resume_ready && (reconnect || retry) && <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onUpdate(record)}>Şifreleri güncelle</Button>}
-          {(record.monitoring || action === "stop") && <Button type="button" size="sm" variant="outline" disabled={action !== undefined || stopPending} onClick={() => onStop(record)}>
-            {action === "stop" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "stop" ? pendingLabels.stop : stopPending ? "Sunucu bekleniyor…" : "Durdur"}
-          </Button>}
-          {record.stage === "complete" && record.target_cleanup?.cleaned === false && !record.monitoring &&
-            <Button type="button" size="sm" variant="outline" disabled={action !== undefined} onClick={() => onCleanup(record)}>
-              {action === "cleanup" && <Spinner aria-hidden="true" data-icon="inline-start" />}{action === "cleanup" ? pendingLabels.cleanup : "Geçici kopyaları temizle"}
-            </Button>}
-          {removable && <Button type="button" size="sm" variant="destructive" disabled={action !== undefined} aria-haspopup="dialog" onClick={e => onDelete(record, e.currentTarget as HTMLButtonElement, e.detail > 0)}>Sil</Button>}
-        </div>
-      </Cell>
+      <Cell label="İşlemler">{actions}</Cell>
     </TableRow>
   )
 }
 
 function Detail({ children, error }: { children?: ReactNode; error?: boolean }) {
   return children === undefined ? null : <small className={error ? "text-destructive" : "text-muted-foreground"}>{children}</small>
+}
+
+function ReplayStatus({ record }: { record: Transfer }) {
+  const replayStages: Record<string, string> = {
+    awaiting_approval: "Yayın onayı bekliyor", publishing: "Yayınlanıyor", stopping: "Durduruluyor",
+    reconciling: "Sonuç kontrol ediliyor", failed: "Başarısız", blocked: "Yayın engellendi",
+  }
+  const tone = record.stage === "complete" ? "success" : record.stage === "failed" ? "error"
+    : ["blocked", "verification_required", "stopped"].includes(record.stage) ? "warning" : "info"
+  return (
+    <>
+      <Badge data-tone={tone}>{replayStages[record.stage] || labels[record.stage]}</Badge>
+      {record.completed_at && <Detail>Doğrulanan bitiş · {new Date(record.completed_at * 1000).toLocaleString("tr-TR")}</Detail>}
+      {record.progress && <Detail>{record.progress}</Detail>}
+      {record.last_error && <Detail error>{errorText(record.last_error)}</Detail>}
+      {!!record.preview?.conflict_count && <Detail error>{record.preview.conflict_count} çakışma var.</Detail>}
+      <Detail>{reviewText(record)}</Detail>
+    </>
+  )
 }
 
 function TransferStatus({ record }: { record: Transfer }) {

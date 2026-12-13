@@ -7,7 +7,7 @@ import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
 import { toast } from "@/components/ui/toast"
 import { canResumePublication, errorText, labels, needsMonitor, pendingLabels, repeatAction, repeatFeedback, type RowAction, type Transfer } from "./model"
-import { FilesDialog, TransferAlert, type RowDialog } from "./dialogs"
+import { FilesDialog, ReplayDialog, TransferAlert, type RowDialog } from "./dialogs"
 import { History } from "./history"
 
 type Feedback = { text: string; error?: boolean }
@@ -47,13 +47,17 @@ export function TransfersPage() {
         const description = [job.source_username, job.target_username].filter(Boolean).join(" → ")
         if (job.stage === "complete") toast.success("Aktarım tamamlandı.", { description })
         else if (job.stage === "stopped") toast.info("Aktarım durduruldu.", { description })
+        else if (job.kind === "replay" && job.stage === "awaiting_approval") toast.info("Yayın planı incelemenizi bekliyor.", { description })
+        else if (job.kind === "replay" && job.stage === "failed") toast.warning("Tekrar aktarım başarısız.", { description })
         else if (["failed", "blocked", "verification_required"].includes(job.stage)) {
           toast.warning(labels[job.stage], { description })
         }
       }
       previousStages.current = new Map(jobs.map(job => [job.id, job.stage]))
       setRecords(jobs)
-      const count = jobs.length ? jobs.length + " aktarım kayıtlı." : "Henüz aktarım yok."
+      const attempts = jobs.filter(job => job.kind === "replay").length
+      const count = attempts ? `${jobs.length - attempts} aktarım · ${attempts} tekrar denemesi.`
+        : jobs.length ? jobs.length + " aktarım kayıtlı." : "Henüz aktarım yok."
       setStatus(count + " Otomatik güncelleniyor · Son güncelleme: " + new Date().toLocaleTimeString("tr-TR"))
     }).catch(error => {
       if (!offline.current) toast.warning("Canlı durum alınamıyor.", { description: "Aktarım sunucuda devam ediyor olabilir." })
@@ -147,11 +151,13 @@ export function TransfersPage() {
     })
   }
 
-  function closeDialog(removed = false) {
+  function closeDialog(removed = false, replayId?: string) {
     const trigger = dialog?.trigger
     setDialog(undefined)
     requestAnimationFrame(() => {
-      if (!removed && trigger?.isConnected && !trigger.disabled) trigger.focus()
+      const row = replayId && document.getElementById("job-" + replayId)
+      if (row) row.focus()
+      else if (!removed && trigger?.isConnected && !trigger.disabled) trigger.focus()
       else document.getElementById("refresh-history")?.focus()
     })
   }
@@ -239,6 +245,7 @@ export function TransfersPage() {
         onRowRefresh={record => runRowAction(record, "status", refresh)}
         onFiles={(record, trigger, pointer) => setDialog({ type: "files", record, trigger, pointer })}
         onDelete={(record, trigger, pointer) => setDialog({ type: "delete", record, trigger, pointer })}
+        onReplay={(record, action, trigger, pointer) => setDialog({ type: "replay", action, record, trigger, pointer })}
         onRepeat={(record, trigger, pointer) => {
           if (!record.resume_ready) prepareRetry(record)
           else if (canResumePublication(record)) setDialog({ type: "resume", record, trigger, pointer })
@@ -255,7 +262,11 @@ export function TransfersPage() {
         })}
       />
       {dialog?.type === "files" && <FilesDialog dialog={dialog} onClose={closeDialog} />}
-      {dialog && dialog.type !== "files" && (
+      {dialog?.type === "replay" && <ReplayDialog dialog={dialog} onClose={id => closeDialog(false, id)}
+        current={records.find(row => row.id === dialog.record.id)}
+        origin={records.find(row => row.id === dialog.record.origin_job_id)}
+        refresh={refreshAfterChange} />}
+      {dialog && (dialog.type === "delete" || dialog.type === "resume") && (
         <TransferAlert dialog={dialog} onClose={closeDialog} onResume={() => repeat(dialog.record)} onDeleted={() => {
           setRecords(jobs => jobs.filter(job => job.id !== dialog.record.id))
           if (retry?.id === dialog.record.id) newTransfer()

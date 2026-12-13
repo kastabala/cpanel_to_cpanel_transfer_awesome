@@ -402,3 +402,368 @@ test('settings preserves SSH ports, selected scope and separate operator actions
   await page.getByRole('link', { name: 'Google ile bağlan' }).waitFor();
   assert.equal(await page.getByLabel('OAuth istemci sırrı').inputValue(), '');
 });
+
+const backup = {
+  id: '1'.repeat(24), stage: 'complete', created_at: 1700000000,
+  source_host: 'offline.example.com', source_username: 'source',
+  target_host: 'original.example.com', target_username: 'first', target_port: 2200,
+  drive_backup_id: 'drive-id', backup_name: 'ilk-yedek', bytes: 2048, folders: ['public_html', 'mail'],
+  original_ready: true, replay_available: true,
+};
+const attempt = {
+  ...backup, kind: 'replay', id: '2'.repeat(24), origin_job_id: backup.id, version: 2,
+  original_host: backup.target_host, original_username: backup.target_username, original_port: backup.target_port,
+  stage: 'awaiting_approval', monitoring: false, target_ready: true, alternate: false, cleaned: false,
+  preview: { digest: 'a'.repeat(64), additions: 1, identical: 42, conflict_count: 0, conflicts: [],
+    mailboxes: [{ email: 'new@example.com', exists: false }], format_change: true, quotas: ['new@example.com 512 MiB'] },
+};
+const linked = { ...backup, replay_ids: [attempt.id] };
+
+for (const width of [375, 1280]) {
+  test(`replay needs separate preparation and publication approval at ${width}px`, async t => {
+    let jobs = [backup];
+    const calls = [];
+    const held = Promise.withResolvers();
+    const page = await panel(t, async (path, request) => {
+      if (path === '/api/jobs') return reply(jobs);
+      if (request.method() !== 'POST') return;
+      calls.push([path, request.postDataJSON()]);
+      if (path.endsWith('/replay')) {
+        await held.promise;
+        jobs = [attempt, linked];
+      } else jobs = [{ ...attempt, stage: 'publishing', monitoring: true }, linked];
+      return reply({ id: attempt.id, stage: jobs[0].stage });
+    });
+    page.setDefaultTimeout(4000);
+    await page.setViewportSize({ width, height: 740 });
+    const trigger = button(page, 'Yedekten tekrar aktar');
+    assert.equal(await trigger.count(), 1);
+    await trigger.press('Enter');
+    const dialog = page.getByRole('dialog');
+    await dialog.getByText(/İlk aktarım başlangıcı/).waitFor();
+    assert.match(await dialog.innerText(), /ilk-yedek/);
+    assert.match(await dialog.innerText(), /public_html, mail/);
+    assert.match(await dialog.innerText(), /2 KB/);
+    assert.match(await dialog.innerText(), /first@original.example.com:2200/);
+    assert.match(await dialog.innerText(), /drive\.file/);
+    assert.equal(await dialog.locator('input[type=password]').count(), 0);
+    assert.doesNotMatch(await dialog.innerText(), /İlk hedef şifresi/);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => document.activeElement?.textContent === 'Yedekten tekrar aktar');
+    await page.keyboard.press('Enter');
+    const prepare = button(dialog, 'Hazırlığı başlat');
+    assert.equal(await prepare.isDisabled(), true);
+    await dialog.getByRole('checkbox', { name: /Hazırlığa/ }).press('Space');
+    await prepare.click();
+    try {
+      const busy = button(dialog, 'Gönderiliyor…');
+      assert.equal(await busy.isDisabled(), true);
+      await dialog.locator('form').dispatchEvent('submit', { cancelable: true, bubbles: true });
+    } finally { held.resolve(); }
+    await button(page, 'Planı incele').waitFor();
+    assert.equal(calls.length, 1);
+    const { request_id, ...body } = calls[0][1];
+    assert.match(request_id, /^[0-9a-f]{32}$/);
+    assert.deepEqual([calls[0][0], body], [`/api/jobs/${backup.id}/replay`, { confirmed: true }]);
+    await page.reload();
+    await button(page, 'Planı incele').click();
+    assert.match(await dialog.innerText(), /1 .*eklenecek.*42 .*korunacak/);
+    assert.match(await dialog.innerText(), /new@example.com.*oluşturulacak/);
+    assert.match(await dialog.innerText(), /512 MiB/);
+    assert.match(await dialog.innerText(), /biçimi değiştirilecek/);
+    assert.doesNotMatch(await dialog.innerText(), /İlk hedef şifresi/);
+    const publish = button(dialog, 'Yayını onayla');
+    assert.equal(await publish.isDisabled(), true);
+    await dialog.getByRole('checkbox', { name: /Posta teslimini/ }).press('Space');
+    assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+    assert.equal(await page.evaluate(() => document.body.scrollWidth <= innerWidth), true);
+    await publish.press('Enter');
+    await history(page).getByText('Yayınlanıyor').waitFor();
+    assert.deepEqual(calls.slice(1), [[`/api/jobs/${attempt.id}/replay/approve`, {
+      version: 2, confirmed: true, writes_paused: true, digest: attempt.preview.digest,
+    }]]);
+  });
+}
+
+test('another target requires fresh consent and only the missing credentials', async t => {
+  const calls = [];
+  const job = { ...backup, original_ready: false };
+  const page = await panel(t, (path, request) => {
+    if (path === '/api/jobs') return reply([job]);
+    if (request.method() === 'POST') {
+      calls.push(request.postDataJSON());
+      return reply({ detail: 'İlk hedefin anahtarı bulunamadı.' }, 409);
+    }
+  });
+  page.setDefaultTimeout(4000);
+  await page.setViewportSize({ width: 375, height: 667 });
+  await button(page, 'Yedekten tekrar aktar').click();
+  const dialog = page.getByRole('dialog');
+  assert.equal(await dialog.locator('input[type=password]').count(), 1);
+  assert.match(await dialog.innerText(), /kayıtlı şifre bulunamadı/);
+  const consent = dialog.getByRole('checkbox', { name: /Hazırlığa/ });
+  await consent.click();
+  await dialog.getByRole('checkbox', { name: 'Farklı hedef kullan' }).press('Space');
+  assert.equal(await consent.isChecked(), false);
+  assert.match(await dialog.innerText(), /iki kez/);
+  await dialog.getByLabel('İlk hedef şifresi').fill('first-secret');
+  await dialog.getByLabel('Yeni hedef adresi').fill('second.example.com');
+  await dialog.getByLabel('Yeni kullanıcı adı').fill('second');
+  await dialog.getByLabel('Yeni hedef şifresi').fill('wrong-secret');
+  await consent.click();
+  await dialog.getByLabel('SSH portu').fill('2222');
+  assert.equal(await consent.isChecked(), false);
+  assert.equal(await dialog.getByLabel('Yeni hedef şifresi').inputValue(), '');
+  await dialog.getByLabel('Yeni hedef şifresi').fill('second-secret');
+  await consent.click();
+  await button(dialog, 'Hazırlığı başlat').click();
+  await dialog.getByText(/İlk hedefin anahtarı bulunamadı/).waitFor();
+  assert.equal(await dialog.evaluate(node => node.scrollWidth <= node.clientWidth), true);
+  assert.deepEqual(await dialog.locator('input[type=password]').evaluateAll(nodes => nodes.map(n => n.value)), ['', '']);
+  assert.equal(await consent.isChecked(), false);
+  const { request_id, ...body } = calls[0];
+  assert.deepEqual(body, { confirmed: true, original_password: 'first-secret',
+    target: { host: 'second.example.com', port: 2222, username: 'second', password: 'second-secret' } });
+  assert.doesNotMatch(await page.content(), /first-secret|second-secret/);
+});
+
+for (const width of [375, 1280]) {
+  test(`grouped attempts allow deleting a cleaned blocked replay without trashing the backup at ${width}px`, async t => {
+    const calls = [];
+    const blocked = { ...attempt, stage: 'blocked', preview: undefined, cleaned: true,
+      last_error: 'İlk hedefte aktarım dizini bulunamadı.' };
+    const older = { ...attempt, stage: 'stopped', cleaned: true, id: '3'.repeat(24), target_username: 'older' };
+    const other = { ...backup, id: '4'.repeat(24), target_username: 'unrelated' };
+    const page = await panel(t, (path, request) => {
+      if (path === '/api/jobs') return reply(calls.length
+        ? [other, older, { ...backup, replay_ids: [older.id] }]
+        : [blocked, other, older, { ...backup, replay_ids: [blocked.id, older.id] }]);
+      if (request.method() !== 'GET') calls.push([request.method(), path, request.postDataJSON()]);
+    });
+    page.setDefaultTimeout(4000);
+    await page.setViewportSize({ width, height: 850 });
+    const group = button(page, 'Tekrar aktarımlar (2)');
+    const child = page.locator('#job-' + blocked.id);
+    assert.deepEqual(await history(page).locator('[id^=job-]').evaluateAll(nodes => nodes.map(n => n.id)),
+      [backup, blocked, older, other].map(job => 'job-' + job.id));
+    assert.equal(await button(page, 'İlk aktarımı sil').isDisabled(), true);
+    assert.equal(await history(page).getByRole('link', { name: 'Drive’da aç' }).count(), 2);
+    assert.match(await child.innerText(), /Yayın engellendi.*İlk hedefte aktarım dizini bulunamadı/s);
+    assert.equal(await child.evaluate(el => el.getBoundingClientRect().right <= innerWidth && el.scrollWidth <= el.clientWidth), true);
+    await group.press('Enter');
+    await child.waitFor({ state: 'hidden' });
+    await poll(page);
+    assert.equal(await group.getAttribute('aria-expanded'), 'false');
+    await group.press('Space');
+    await button(child, 'Sil').press('Enter');
+    const dialog = page.getByRole('alertdialog', { name: 'Denemeyi sil' });
+    await dialog.getByText(/ortak Drive yedeği korunacak/).waitFor();
+    await button(dialog, 'İptal').click();
+    assert.deepEqual(calls, []);
+    await button(child, 'Sil').click();
+    await button(dialog, 'Sil').click();
+    await button(page, 'Tekrar aktarımlar (1)').waitFor();
+    assert.deepEqual(calls, [['DELETE', '/api/jobs/' + blocked.id, { confirmed: true }]]);
+    await history(page).getByText(/older@/).waitFor();
+    assert.equal(await button(page, 'İlk aktarımı sil').isDisabled(), true);
+  });
+}
+
+test('a stale plan and new mail prevent approval, cancellation leaves the linked backup intact', async t => {
+  const calls = [];
+  let job = attempt;
+  const page = await panel(t, (path, request) => {
+    if (path === '/api/jobs') return reply(job ? [job, linked] : [backup]);
+    if (request.method() === 'POST') {
+      calls.push([path, request.postDataJSON()]);
+      job = { ...job, stage: 'stopped', cleaned: true };
+      return reply(job);
+    }
+    if (request.method() === 'DELETE') {
+      calls.push([path, request.postDataJSON()]);
+      job = null;
+    }
+  });
+  page.setDefaultTimeout(4000);
+  assert.equal(await button(page, 'Sil').isDisabled(), true);
+  await history(page).getByText('Silmek için önce denemeyi durdurun.').waitFor();
+  assert.equal(await button(page, 'Yedekten tekrar aktar').count(), 1);
+  await button(page, 'Planı incele').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('checkbox', { name: /Posta teslimini/ }).click();
+  job = { ...attempt, stage: 'blocked', version: 3, last_error: 'Hedefte yeni posta var.',
+    preview: { ...attempt.preview, conflict_count: 1, conflicts: ['mail/new/message'] } };
+  await poll(page);
+  await dialog.getByText(/Kayıt değişti/).waitFor();
+  assert.equal(await button(dialog, 'Yayını onayla').isDisabled(), true);
+  await button(dialog, 'İptal').click();
+  await button(page, 'Planı incele').click();
+  assert.match(await dialog.innerText(), /mail\/new\/message/);
+  assert.match(await dialog.innerText(), /yeni posta/);
+  assert.equal(await button(dialog, 'Yayını onayla').isDisabled(), true);
+  await page.keyboard.press('Escape');
+  assert.equal(await button(page, 'Tekrar dene').count(), 0);
+  assert.equal(await button(page, 'Yedekten devam et').count(), 0);
+  await button(page, 'Denemeyi durdur').click();
+  await button(dialog, 'Durdur').click();
+  await button(page, 'Sil').click();
+  const alert = page.getByRole('alertdialog');
+  assert.match(await alert.innerText(), /Drive yedeği korunacak/);
+  assert.doesNotMatch(await alert.innerText(), /Çöp Kutusu/);
+  await button(alert, 'Sil').click();
+  await page.getByText('Aktarım kaydı silindi.').waitFor();
+  assert.deepEqual(calls, [[`/api/jobs/${attempt.id}/replay/stop`, { version: 3 }],
+    [`/api/jobs/${attempt.id}`, { confirmed: true }]]);
+  assert.equal(await page.getByRole('link', { name: 'Drive’da aç' }).count(), 1);
+});
+
+test('alternate replay rechecks only its fixed target, recovers, reviews and cleans up the same attempt', async t => {
+  const calls = [];
+  let job = { ...attempt, alternate: true, target_username: 'second', target_host: 'second.example.com',
+    target_ready: false, stage: 'blocked', last_error: 'Hedefte yeni posta var.' };
+  const page = await panel(t, (path, request) => {
+    if (path === '/api/jobs') return reply([job, linked]);
+    if (request.method() !== 'POST') return;
+    const action = path.split('/').at(-1);
+    calls.push([path, request.postDataJSON()]);
+    const next = {
+      recheck: { stage: 'preparing', target_ready: true, monitoring: true },
+      reconnect: { stage: 'verification_required', partial: false },
+      verify: { partial: true, review: { added: 4, missing: 5, changed: 2, mailboxes_created: 1 } },
+      close: { stage: 'failed' },
+      cleanup: { cleaned: true },
+    };
+    job = { ...job, version: job.version + 1, ...next[action] };
+    return reply({ id: job.id, stage: job.stage });
+  });
+  page.setDefaultTimeout(4000);
+  const dialog = page.getByRole('dialog');
+  await button(page, 'Yeniden kontrol et').click();
+  assert.equal(await dialog.getByRole('checkbox', { name: 'Farklı hedef kullan' }).count(), 0);
+  assert.match(await dialog.innerText(), /second@second.example.com/);
+  assert.match(await dialog.innerText(), /first@original.example.com/);
+  assert.equal(await dialog.locator('input[type=password]').count(), 1);
+  await dialog.getByLabel('Yeni hedef şifresi').fill('replacement');
+  await dialog.getByRole('checkbox', { name: /Hazırlığa/ }).press('Space');
+  await button(dialog, 'Hazırlığı yenile').click();
+  await history(page).getByText('Hazırlanıyor').waitFor();
+  assert.equal(await button(page, 'Yeniden bağlan').count(), 0);
+  assert.equal(await button(page, 'Denemeyi durdur').count(), 1);
+  job = { ...job, monitoring: false };
+  await poll(page);
+  await button(page, 'Yeniden bağlan').click();
+  await button(dialog, 'Bağlan').click();
+  await button(page, 'Sonucu doğrula').waitFor();
+  assert.equal(await button(page, 'İncelemeyi kapat').count(), 0);
+  await button(page, 'Sonucu doğrula').click();
+  await button(dialog, 'Doğrula').click();
+  await button(page, 'İncelemeyi kapat').click();
+  assert.match(await dialog.innerText(), /4 öğe eklendi.*5 eksik.*2 farklı.*1 posta kutusu/);
+  const close = button(dialog, 'Başarısız olarak kapat');
+  assert.equal(await close.isDisabled(), true);
+  await dialog.getByRole('checkbox', { name: /Kısmi sonucu/ }).press('Space');
+  await close.click();
+  await history(page).getByText('Başarısız', { exact: true }).waitFor();
+  assert.equal(await button(page, 'Sil').isDisabled(), true);
+  await history(page).getByText('Önce geçici kopyaları temizleyin.').waitFor();
+  await button(page, 'Geçici kopyaları temizle').click();
+  await button(dialog, 'Kopyaları temizle').click();
+  await history(page).getByText('Önce geçici kopyaları temizleyin.').waitFor({ state: 'hidden' });
+  assert.equal(await button(page, 'Sil').isEnabled(), true);
+  assert.deepEqual(calls, [
+    ['recheck', { version: 2, confirmed: true, target_password: 'replacement' }],
+    ['reconnect', { version: 3 }], ['verify', { version: 4 }],
+    ['close', { version: 5, confirmed: true }], ['cleanup', { version: 6 }],
+  ].map(([action, data]) => [`/api/jobs/${job.id}/replay/${action}`, data]));
+});
+
+test('late action responses never supersede a newer result, or reopen a stale approval', async t => {
+  let job = attempt;
+  const held = Promise.withResolvers();
+  const page = await panel(t, async (path, request) => {
+    if (path === '/api/jobs') return reply([job, linked]);
+    if (request.method() === 'POST') {
+      await held.promise;
+      return reply({ id: job.id, stage: 'publishing' });
+    }
+  });
+  page.setDefaultTimeout(4000);
+  await button(page, 'Planı incele').click();
+  const dialog = page.getByRole('dialog');
+  const paused = dialog.getByRole('checkbox', { name: /Posta teslimini/ });
+  await paused.click();
+  await button(dialog, 'Yayını onayla').click();
+  try {
+    await button(dialog, 'Gönderiliyor…').waitFor();
+    assert.equal(await paused.isDisabled(), true);
+    job = { ...job, version: 4, stage: 'complete', completed_at: 1700010000 };
+    await poll(page);
+    await history(page).getByText(/Doğrulanan bitiş/).waitFor();
+  } finally { held.resolve(); }
+  await dialog.waitFor({ state: 'hidden' });
+  assert.equal(await button(page, 'Planı incele').count(), 0);
+  assert.doesNotMatch(await history(page).innerText(), /Yayınlanıyor/);
+});
+
+test('legacy records explain unavailable replay, and a lost preparation response is never auto-submitted again', async t => {
+  let calls = 0;
+  const ineligible = { ...backup, id: '3'.repeat(24), replay_available: false, replay_reason: 'Posta kanıtı eksik.' };
+  const page = await panel(t, (path, request) => {
+    if (path === '/api/jobs') return reply([ineligible, backup]);
+    if (request.method() === 'POST') { calls++; return 'offline'; }
+  });
+  page.setDefaultTimeout(4000);
+  assert.equal(await button(page, 'Yedekten tekrar aktar').count(), 1);
+  assert.match(await history(page).innerText(), /Posta kanıtı eksik/);
+  await button(page, 'Yedekten tekrar aktar').click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('checkbox', { name: /Hazırlığa/ }).click();
+  await button(dialog, 'Hazırlığı başlat').click();
+  await dialog.getByText(/İsteğin sonucu alınamadı/).waitFor();
+  await poll(page);
+  assert.equal(await button(dialog, 'Hazırlığı başlat').isDisabled(), true);
+  assert.equal(calls, 1);
+});
+
+test('switching a prepared target starts a separate attempt with its own approvals', async t => {
+  const calls = [];
+  const next = { ...attempt, id: '4'.repeat(24), alternate: true, target_username: 'second',
+    target_host: 'other.example.com', target_port: 22, preview: { ...attempt.preview, digest: 'b'.repeat(64) } };
+  const stopped = { ...attempt, stage: 'stopped', cleaned: true };
+  const both = { ...backup, replay_ids: [attempt.id, next.id] };
+  let jobs = [attempt, linked];
+  const page = await panel(t, (path, request) => {
+    if (path === '/api/jobs') return reply(jobs);
+    if (request.method() !== 'POST') return;
+    calls.push([path, request.postDataJSON()]);
+    if (path.endsWith('/stop')) jobs = [stopped, linked];
+    if (path.endsWith('/replay')) jobs = [next, stopped, both];
+    if (path.endsWith('/approve')) jobs = [{ ...next, stage: 'complete', completed_at: 1700020000 }, stopped, both];
+    return reply({ id: jobs[0].id, stage: jobs[0].stage });
+  });
+  page.setDefaultTimeout(4000);
+  const dialog = page.getByRole('dialog');
+  await button(page, 'Denemeyi durdur').click();
+  await button(dialog, 'Durdur').click();
+  await history(page).getByText('Durduruldu', { exact: true }).waitFor();
+  await button(page, 'Yedekten tekrar aktar').click();
+  await dialog.getByRole('checkbox', { name: 'Farklı hedef kullan' }).click();
+  await dialog.getByLabel('Yeni hedef adresi').fill(next.target_host);
+  await dialog.getByLabel('Yeni kullanıcı adı').fill(next.target_username);
+  await dialog.getByLabel('Yeni hedef şifresi').fill('second-secret');
+  assert.equal(await button(dialog, 'Hazırlığı başlat').isDisabled(), true);
+  await dialog.getByRole('checkbox', { name: /Hazırlığa/ }).click();
+  await button(dialog, 'Hazırlığı başlat').click();
+  await button(page, 'Planı incele').waitFor();
+  await page.waitForFunction(id => document.activeElement?.id === 'job-' + id, next.id);
+  await button(page, 'Planı incele').press('Enter');
+  await dialog.getByText(/second@other.example.com/).waitFor();
+  assert.equal(await button(dialog, 'Yayını onayla').isDisabled(), true);
+  await dialog.getByRole('checkbox', { name: /Posta teslimini/ }).click();
+  await button(dialog, 'Yayını onayla').click();
+  await history(page).getByText(/Doğrulanan bitiş/).waitFor();
+  assert.equal(await history(page).getByText('Tamamlandı', { exact: true }).count(), 2);
+  assert.deepEqual(calls.map(([path]) => path), [`/api/jobs/${attempt.id}/replay/stop`,
+    `/api/jobs/${backup.id}/replay`, `/api/jobs/${next.id}/replay/approve`]);
+  assert.equal(calls[2][1].digest, next.preview.digest);
+});

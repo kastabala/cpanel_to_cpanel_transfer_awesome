@@ -125,7 +125,7 @@ button[aria-disabled="true"] { opacity: 0.6; }
   width: 27%;
 }
 
-.history-table :is(th, td):last-child {
+.history-table :is(th, td):nth-child(5) {
   width: 25%;
 }
 
@@ -211,7 +211,7 @@ button[aria-disabled="true"] { opacity: 0.6; }
     padding-block: 0.375rem;
   }
 
-  .history-table td:nth-child(n) {
+  .history-table td:not([colspan]) {
     display: grid;
     grid-template-columns: 4rem minmax(0, 1fr);
     gap: 0.75rem;

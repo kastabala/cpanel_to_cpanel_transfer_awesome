@@ -24,6 +24,7 @@ MIB = 1024 ** 2
 MAX_ARCHIVE_MANIFEST_BYTES = 128 * MIB
 HOME = Path(os.path.expanduser("~")).resolve()
 JOB = None
+ARCHIVE_ID = None
 
 
 def atomic_json(path, value):
@@ -838,7 +839,7 @@ def archive_once():
         error_stream.close()
 
 
-def stage_archive():
+def stage_archive(decrypt=None, folders=None):
     """Decrypt directly into an isolated directory; never extract into the account home."""
     expected = json.loads((JOB / "archive.json").read_text())
     encrypted = JOB / "payload.tar.gpg"
@@ -849,9 +850,12 @@ def stage_archive():
     staging = JOB / "staging"
     if staging.exists() or staging.is_symlink():
         raise RuntimeError("STAGING_ALREADY_EXISTS")
-    error_stream = open(str(JOB / "decryption.log"), "wb")
-    process = subprocess.Popen(["gpg", "--homedir", str(JOB / "gnupg"), "--batch", "--decrypt", str(encrypted)],
-                               stdout=subprocess.PIPE, stderr=error_stream)
+    if decrypt:
+        process = decrypt()
+    else:
+        with open(str(JOB / "decryption.log"), "wb") as error_stream:
+            process = subprocess.Popen(["gpg", "--homedir", str(JOB / "gnupg"), "--batch", "--decrypt", str(encrypted)],
+                                       stdout=subprocess.PIPE, stderr=error_stream)
     try:
         with tarfile.open(fileobj=process.stdout, mode="r|*") as source:
             first = source.next()
@@ -861,7 +865,9 @@ def stage_archive():
                 raise RuntimeError("ARCHIVE_MANIFEST_TOO_LARGE")
             manifest = json.loads(source.extractfile(first).read())
             roots = manifest["folders"]
-            if manifest["job"] != JOB.name or not roots or len(set(roots)) != len(roots) or any(root not in ROOTS for root in roots):
+            if folders is not None and roots != folders:
+                raise RuntimeError("INVALID_ARCHIVE_SELECTION")
+            if manifest["job"] != (ARCHIVE_ID or JOB.name) or not roots or len(set(roots)) != len(roots) or any(root not in ROOTS for root in roots):
                 raise RuntimeError("INVALID_ARCHIVE_SELECTION")
             entries = {}
             for entry in manifest["entries"]:
@@ -947,7 +953,6 @@ def stage_archive():
             process.terminate()
             process.wait(timeout=15)
         process.stdout.close()
-        error_stream.close()
 
 
 def cpanel_api(module, function, arguments=()):
@@ -1088,14 +1093,14 @@ def staged_manifest():
     current = json.loads((JOB / "status.json").read_text())
     if current.get("stage") not in ("staged_verified", "publication_blocked", "publishing", "complete"):
         raise RuntimeError("ARCHIVE_NOT_STAGED_AND_VERIFIED")
-    if value.get("job") != JOB.name:
+    if value.get("job") != (ARCHIVE_ID or JOB.name):
         raise RuntimeError("MANIFEST_JOB_MISMATCH")
     return value
 
 
 def verify_staging():
     manifest = json.loads((JOB / "manifest.json").read_text())
-    if manifest.get("job") != JOB.name:
+    if manifest.get("job") != (ARCHIVE_ID or JOB.name):
         raise RuntimeError("MANIFEST_JOB_MISMATCH")
     verified, copied = 0, 0
     for entry in manifest["entries"]:
@@ -1165,6 +1170,8 @@ def mailbox_plan(manifest):
 
 
 def native_mail_metadata(path, mailboxes):
+    if not path.startswith("etc/"):
+        return False
     parts = path.split("/")
     domains = {item["domain"] for item in mailboxes}
     return (len(parts) >= 3 and parts[0] == "etc" and parts[1] in domains
@@ -1366,10 +1373,23 @@ def private_recovery_directories(manifest):
     return folders
 
 
-def publish(align_mail=False):
+def verified_quota_path(box, adjustments):
+    quota = target_path("etc/{}/quota".format(box["domain"]))
+    expected = adjustments[box["email"]]["target_quota_mib"] * MIB
+    if mailbox_quotas(quota).get(box["user"]) != expected:
+        raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
+    return "mail/{}/{}/maildirsize".format(box["domain"], box["user"])
+
+
+def require_publication_capacity(entries):
+    require_capacity(sum(e["size"] for e in entries if e["type"] == "file")
+                     + len(entries) * 4096 + 64 * MIB, len(entries) + 30)
+
+
+def publish(align_mail=False, preserved_paths=(), before_write=None, check_mail=None):
     recovered = False
     recovery_dirs = {}
-    preserved = []
+    preserved = list(preserved_paths)
     if align_mail:
         check_stop()
         previous = json.loads((JOB / "status.json").read_text())
@@ -1400,16 +1420,9 @@ def publish(align_mail=False):
     quota_receipt = JOB / "mail-quota-adjustments.json"
     quota_adjustments = json.loads(quota_receipt.read_text()) if quota_receipt.is_file() else {}
 
-    def preserve_adjusted_quota(box):
-        quota = target_path("etc/{}/quota".format(box["domain"]))
-        expected = quota_adjustments[box["email"]]["target_quota_mib"] * MIB
-        if mailbox_quotas(quota).get(box["user"]) != expected:
-            raise RuntimeError("TARGET_MAILBOX_QUOTA_NOT_VERIFIED")
-        preserved.append("mail/{}/{}/maildirsize".format(box["domain"], box["user"]))
-
     for box in boxes:
         if box["exists"] and box["email"] in quota_adjustments:
-            preserve_adjusted_quota(box)
+            preserved.append(verified_quota_path(box, quota_adjustments))
     plan = publication_plan(recovery_dirs, full_conflicts=recovered, preserved=preserved)
     if recovered and plan["conflict_count"]:
         preserved.extend(back_up_empty_mailbox_metadata(plan))
@@ -1437,8 +1450,9 @@ def publish(align_mail=False):
             selected_quotas[box["email"]] = max_mib
         else:
             selected_quotas[box["email"]] = requested_mib
-    require_capacity(sum(e["size"] for e in manifest["entries"] if e["type"] == "file") + len(manifest["entries"]) * 4096 + 64 * 1024 * 1024,
-                     len(manifest["entries"]) + 30)
+    require_publication_capacity(manifest["entries"])
+    if before_write:
+        before_write()
     if format_conflict:
         check_stop()
         target = target_path("mail/mailbox_format.cpanel")
@@ -1450,6 +1464,8 @@ def publish(align_mail=False):
             return state("publication_blocked", partial_publication=recovered, **plan)
     # Retain the exact pre-creation paths: only fresh cPanel-generated files can be relocated.
     before = {e["path"] for e in snapshot(manifest["folders"], hashes=False)}
+    if check_mail:
+        check_mail()
     for box in boxes:
         if box["exists"]:
             continue
@@ -1468,8 +1484,10 @@ def publish(align_mail=False):
                        "send_welcome_email=0", "skip_update_db=0"))
         finally:
             hash_file.unlink()
+        if check_mail:
+            check_mail()
         if adjusted:
-            preserve_adjusted_quota(box)
+            preserved.append(verified_quota_path(box, quota_adjustments))
     generated_fingerprints = {}
     for entry in snapshot(manifest["folders"], hashes=False):
         if entry["path"] not in before and entry["type"] == "file":
@@ -1482,11 +1500,15 @@ def publish(align_mail=False):
     new_dirs, files_done, copied = list(recovery_dirs.values()), 0, 0
     entries = sorted(manifest["entries"], key=lambda item: not item["path"].startswith("mail/") and item["path"] != "mail")
     state("publishing", entries_done=0, total_entries=len(entries))
+    mail_done = False
     for index, entry in enumerate(entries):
         check_stop()
         if index and index % 100 == 0:
             state("publishing", entries_done=index, total_entries=len(entries), files_done=files_done, bytes_done=copied)
         relative = entry["path"]
+        if check_mail and not mail_done and relative.split("/")[0] != "mail":
+            check_mail()
+            mail_done = True
         path = target_path(relative)
         staged = JOB / "staging" / relative
         if relative in preserved:
@@ -1505,7 +1527,7 @@ def publish(align_mail=False):
                 # Recheck the complete conflict plan before publication; no existing file is overwritten.
                 if entry["type"] == "file" and path.is_file() and not path.is_symlink() and sha256(path) == entry["sha256"]:
                     continue
-                if published_log_matches(path, entry):
+                if not ARCHIVE_ID and published_log_matches(path, entry):
                     continue
                 if entry["type"] == "symlink" and path.is_symlink() and os.readlink(str(path)) == entry["link"]:
                     continue
@@ -1526,18 +1548,26 @@ def publish(align_mail=False):
                 raise RuntimeError("STAGED_FILE_CHANGED_BEFORE_PUBLICATION")
             temporary = path.with_name(".cpanel-migration-" + JOB.name + ".part")
             with open(str(staged), "rb") as content, open(str(temporary), "xb") as output:
-                shutil.copyfileobj(content, output, length=1024 * 1024)
-                output.flush()
-                os.fsync(output.fileno())
-            os.chmod(str(temporary), entry["mode"])
-            os.utime(str(temporary), ns=(entry["mtime_ns"], entry["mtime_ns"]))
-            os.link(str(temporary), str(path))  # Fails atomically if another writer has created the destination.
-            temporary.unlink()
+                try:
+                    shutil.copyfileobj(content, output, length=1024 * 1024)
+                    output.flush()
+                    os.fsync(output.fileno())
+                    os.chmod(str(temporary), entry["mode"])
+                    os.utime(str(temporary), ns=(entry["mtime_ns"], entry["mtime_ns"]))
+                    check_stop()
+                    os.link(str(temporary), str(path))  # Fails atomically if another writer has created the destination.
+                finally:
+                    temporary.unlink()
             copied += entry["size"]
             files_done += 1
     for path, entry in sorted(new_dirs, key=lambda item: len(item[0].parts), reverse=True):
         os.chmod(str(path), entry["mode"])
         os.utime(str(path), ns=(entry["mtime_ns"], entry["mtime_ns"]))
+    return verify_published(manifest, boxes, preserved, quota_adjustments)
+
+
+def verify_published(manifest, boxes, preserved, quota_adjustments):
+    entries = manifest["entries"]
     # Native records must retain the original password hash under the target account's UID/home.
     recognized = mailbox_plan(manifest)
     if any(not box["exists"] for box in recognized):
@@ -1554,6 +1584,10 @@ def publish(align_mail=False):
             state("verifying_publication", entries_done=index, total_entries=len(entries))
         if entry["path"] in preserved:
             continue
+        if ARCHIVE_ID and entry["type"] == "directory" and not native_mail_metadata(entry["path"], boxes):
+            path = target_path(entry["path"])
+            if path.is_symlink() or not path.is_dir() or stat.S_IMODE(path.stat().st_mode) != entry["mode"]:
+                raise RuntimeError("PUBLISHED_DIRECTORY_MISMATCH")
         if entry["type"] == "symlink" and not native_mail_metadata(entry["path"], boxes):
             path = target_path(entry["path"])
             if not path.is_symlink() or os.readlink(str(path)) != entry["link"]:
@@ -1561,7 +1595,7 @@ def publish(align_mail=False):
         if entry["type"] != "file" or native_mail_metadata(entry["path"], boxes):
             continue
         path = target_path(entry["path"])
-        if not published_log_matches(path, entry) and (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"] or sha256(path) != entry["sha256"]):
+        if (ARCHIVE_ID or not published_log_matches(path, entry)) and (path.is_symlink() or not path.is_file() or path.stat().st_size != entry["size"] or sha256(path) != entry["sha256"]):
             raise RuntimeError("PUBLISHED_FILE_CHECKSUM_MISMATCH")
         if stat.S_IMODE(path.stat().st_mode) != entry["mode"]:
             raise RuntimeError("PUBLISHED_FILE_PERMISSION_MISMATCH")
